@@ -1,22 +1,11 @@
 name: Nexus Build
-
 on:
   push:
-    branches:
-      - main
-      - 'feat/**'
-  workflow_dispatch:
-    inputs:
-      tag:
-        description: 'Release tag to publish (e.g. v1.8.2-nexus.1). Leave empty for CI check only.'
-        required: false
-        default: ''
-
+    branches: ['feat/**', 'main']
+    tags: ['v*']
 jobs:
   build:
     runs-on: macos-26-intel
-    permissions:
-      contents: write
     steps:
       - uses: actions/checkout@v4
       - name: Install SwiftLint and xcodegen
@@ -27,19 +16,14 @@ jobs:
         run: make test
       - name: Typecheck x86_64 slice
         run: make typecheck-x86
-      - name: Localization keys & format specifiers
+      - name: Localization checks
         run: |
           make loc-check
           python3 scripts/check-format-specifiers.py Crisp/Resources/Localizable.xcstrings
-      - name: Build release DMG + Crisp-app.zip (dry run, unsigned/ad-hoc)
+      - name: Build release DMG + Crisp-app.zip
         run: |
-          TAG="v1.8.2-nexus-local"
-          if [ -n "${{ inputs.tag }}" ]; then TAG="${{ inputs.tag }}"; fi
-          ./scripts/release.sh "$TAG"
-          VERSION="${TAG#v}"
+          ./scripts/release.sh v1.8.2-nexus-local
           ditto -c -k --keepParent build/Crisp.app build/Crisp-app.zip
-          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
-          echo "BUILT_TAG=$TAG" >> "$GITHUB_ENV"
       - name: Sign with Crisp Dev certificate & repackage when secret is configured
         env:
           DEV_CERT_P12_BASE64: ${{ secrets.CRISP_DEV_P12_BASE64 }}
@@ -59,7 +43,6 @@ jobs:
 
           APP="build/Crisp.app"
           FW="$APP/Contents/Frameworks/Sparkle.framework"
-          # Sign Sparkle nested binaries inside-out (they were ad-hoc signed by release.sh)
           codesign --force --sign "Crisp Dev" "$FW/Versions/B/Autoupdate"
           codesign --force --sign "Crisp Dev" "$FW/Versions/B/Updater.app"
           codesign --force --sign "Crisp Dev" "$FW"
@@ -68,9 +51,10 @@ jobs:
           codesign --verify --deep --strict "$APP"
 
           xattr -cr "$APP"
-          rm -f build/Crisp-app.zip Crisp.dmg
+          python3 -c 'import os; [os.remove(p) for p in ["build/Crisp-app.zip", "Crisp.dmg"] if os.path.exists(p)]'
           ditto -c -k --keepParent "$APP" build/Crisp-app.zip
           STAGE="build/dmg-signed"
+          python3 -c 'import shutil; shutil.rmtree("build/dmg-signed", ignore_errors=True)'
           mkdir -p "$STAGE"
           cp -R "$APP" "$STAGE/"
           ln -s /Applications "$STAGE/Applications"
@@ -83,19 +67,18 @@ jobs:
             build/Crisp-app.zip
             Crisp.dmg
           retention-days: 14
-      - name: Publish GitHub Release when tag is given
-        if: ${{ (github.event_name == 'workflow_dispatch' && inputs.tag != '') || startsWith(github.ref, 'refs/tags/') || github.ref == 'refs/heads/feat/headless-preset-and-virtual-hidpi' }}
+      - name: Publish GitHub Release on feature branch push (auto v1.8.2-nexus.N tag) or version tag
+        if: ${{ github.ref == 'refs/heads/feat/headless-preset-and-virtual-hidpi' || startsWith(github.ref, 'refs/tags/') }}
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          TAG="${{ inputs.tag }}"
-          if [ -z "$TAG" ]; then TAG="v1.8.2-nexus-dev"; fi
-          if [ -z "$TAG" ]; then TAG="${GITHUB_REF#refs/tags/}"; fi
-          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release upload "$TAG" build/Crisp-app.zip Crisp.dmg --repo "$GITHUB_REPOSITORY" --clobber
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            TAG="${GITHUB_REF#refs/tags/}"
           else
-            gh release create "$TAG" build/Crisp-app.zip Crisp.dmg \
-              --repo "$GITHUB_REPOSITORY" \
-              --title "Crisp $TAG (local fork build)" \
-              --notes "Self-built fork of didriksg/Crisp with laptop-only virtual-only presets, virtual HiDPI ladder and rotation capture. Signed ad-hoc or with local Crisp Dev certificate."
+            TAG="v1.8.2-nexus-r${GITHUB_RUN_NUMBER}"
           fi
+          echo "Publishing $TAG"
+          gh release create "$TAG" build/Crisp-app.zip Crisp.dmg \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "Crisp $TAG (local fork build)" \
+            --notes "Self-built fork build from commit $GITHUB_SHA. Signed with Crisp Dev certificate."
