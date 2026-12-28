@@ -19,7 +19,7 @@ struct HDRToggleView: View {
             // around them was already cleared when it ran, so opening the page
             // could switch HDR (#384).
             SettingSwitchRow(inForm: inForm, icon: "tv.fill", color: .purple, label: "HDR",
-                             isOn: Binding(get: { isOn }, set: request))
+                             isOn: Binding(get: { isOn }, set: { request($0) }))
             .onAppear { resyncFromLiveState() }
             // HDR can change outside Crisp (System Settings, auto-boost teardown) while the panel is open;
             // every flip fires a reconfiguration, so re-read.

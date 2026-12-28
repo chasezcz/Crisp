@@ -15,7 +15,7 @@ struct ExtraBrightnessView: View {
             // not on onChange, which also ran for the resyncs below and switched
             // Extra Brightness on again at every page open (#384).
             SettingSwitchRow(inForm: inForm, icon: "sun.max.fill", color: .yellow,
-                             label: "Extra Brightness", isOn: Binding(get: { isOn }, set: request))
+                             label: "Extra Brightness", isOn: Binding(get: { isOn }, set: { request($0) }))
             .onAppear { isOn = BrightnessBoostService.shared.isEnabled(for: display) }
             // The service can silently disable boost (BrightnessBoostService.headroomLossPolls); re-read on
             // every panel open.
