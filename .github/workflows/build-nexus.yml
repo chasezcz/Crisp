@@ -8,8 +8,23 @@ jobs:
     runs-on: macos-26-intel
     steps:
       - uses: actions/checkout@v4
-      - name: Install SwiftLint and xcodegen
-        run: HOMEBREW_NO_AUTO_UPDATE=1 brew install swiftlint xcodegen
+      - name: Install prebuilt SwiftLint and XcodeGen (no source build)
+        run: |
+          mkdir -p "$RUNNER_TEMP/tools/swiftlint" "$RUNNER_TEMP/tools/xcodegen"
+          curl -fsSL "https://github.com/realm/SwiftLint/releases/download/0.65.1/SwiftLint.amd64.zip" -o "$RUNNER_TEMP/swiftlint.zip"
+          ditto -x -k "$RUNNER_TEMP/swiftlint.zip" "$RUNNER_TEMP/tools/swiftlint"
+          curl -fsSL "https://github.com/yonaskolb/XcodeGen/releases/download/2.49.1/xcodegen.zip" -o "$RUNNER_TEMP/xcodegen.zip"
+          ditto -x -k "$RUNNER_TEMP/xcodegen.zip" "$RUNNER_TEMP/tools/xcodegen"
+          ls -la "$RUNNER_TEMP/tools/swiftlint" "$RUNNER_TEMP/tools/xcodegen"
+          SWIFTLINT_BIN=$(find "$RUNNER_TEMP/tools/swiftlint" -name swiftlint -type f -perm +111 | head -n 1)
+          XCODEGEN_BIN=$(find "$RUNNER_TEMP/tools/xcodegen" -name xcodegen -type f -perm +111 | head -n 1)
+          if [ -z "$SWIFTLINT_BIN" ]; then SWIFTLINT_BIN=$(find "$RUNNER_TEMP/tools/swiftlint" -name swiftlint -type f | head -n 1); chmod +x "$SWIFTLINT_BIN"; fi
+          if [ -z "$XCODEGEN_BIN" ]; then XCODEGEN_BIN=$(find "$RUNNER_TEMP/tools/xcodegen" -name xcodegen -type f | head -n 1); chmod +x "$XCODEGEN_BIN"; fi
+          sudo ln -sf "$SWIFTLINT_BIN" /usr/local/bin/swiftlint
+          sudo ln -sf "$XCODEGEN_BIN" /usr/local/bin/xcodegen
+          xattr -cr "$RUNNER_TEMP/tools"
+          swiftlint version
+          xcodegen version
       - name: SwiftLint (strict)
         run: swiftlint lint --strict --reporter github-actions-logging
       - name: Unit tests
