@@ -96,7 +96,7 @@ final class PresetLayoutPlanTests: XCTestCase {
     func testLegacyPresetWithoutRotationDecodesAndKeepsCompatibility() throws {
         let json = Data("""
         {"id":"11111111-2222-3333-4444-555555555555","name":"Old","icon":"display",
-         "displays":[{"id":"99999999-8888-7777-6666-555555555555","displayUUID":"ABC","width":2560,"height":1440}]}
+         "displays":[{"id":"99999999-8888-7777-6666-555555555555","displayUUID":"ABC","width":2560,"height":1440,"arrangementX":0,"arrangementY":0}]}
         """.utf8)
         let preset = try JSONDecoder().decode(DisplayPreset.self, from: json)
         XCTAssertNil(preset.headlessOnly)
