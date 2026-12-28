@@ -13,21 +13,13 @@ on:
         required: false
         default: ''
 
-permissions:
-  contents: write
-
-concurrency:
-  group: fork-ci-${{ github.event_name == 'workflow_dispatch' && 'release' || 'push' }}-${{ github.ref }}
-  cancel-in-progress: ${{ !(github.event_name == 'workflow_dispatch' && inputs.tag != '') }}
-
 jobs:
-  check:
-    name: Lint, test, typecheck & localization
+  build:
     runs-on: macos-26-intel
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
       - name: Install SwiftLint and xcodegen
         run: HOMEBREW_NO_AUTO_UPDATE=1 brew install swiftlint xcodegen
       - name: SwiftLint (strict)
@@ -93,11 +85,12 @@ jobs:
             Crisp.dmg
           retention-days: 14
       - name: Publish GitHub Release when tag is given
-        if: ${{ (github.event_name == 'workflow_dispatch' && inputs.tag != '') || startsWith(github.ref, 'refs/tags/') }}
+        if: ${{ (github.event_name == 'workflow_dispatch' && inputs.tag != '') || startsWith(github.ref, 'refs/tags/') || github.ref == 'refs/heads/feat/headless-preset-and-virtual-hidpi' }}
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           TAG="${{ inputs.tag }}"
+          if [ -z "$TAG" ]; then TAG="v1.8.2-nexus-dev"; fi
           if [ -z "$TAG" ]; then TAG="${GITHUB_REF#refs/tags/}"; fi
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload "$TAG" build/Crisp-app.zip Crisp.dmg --repo "$GITHUB_REPOSITORY" --clobber
