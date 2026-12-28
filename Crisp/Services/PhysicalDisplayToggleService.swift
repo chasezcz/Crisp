@@ -205,6 +205,7 @@ final class PhysicalDisplayToggleService: ObservableObject {
     private var reapplyInFlight: Set<String> = []
 
     func noteVirtualOnlyDisconnect(uuid: String) {
+        guard !uuid.hasPrefix("v"), !uuid.hasPrefix("id-") else { return }
         guard !virtualOnlySessionUUIDs.contains(uuid) else { return }
         virtualOnlySessionUUIDs.insert(uuid)
         saveVirtualOnlySession()
@@ -429,7 +430,7 @@ final class PhysicalDisplayToggleService: ObservableObject {
         case .success:
             remember(snapshot)
             if hasLiveCrispVirtualDisplay() {
-                noteVirtualOnlyDisconnect(uuid: display.displayUUID)
+                noteVirtualOnlyDisconnect(uuid: snapshot.uuid)
             }
             PresetService.shared.noteConnectionChange()
             if fromPreset {
@@ -444,7 +445,7 @@ final class PhysicalDisplayToggleService: ObservableObject {
             // disable that lands late has no Reconnect row and no blackout rescue.
             remember(snapshot)
             if hasLiveCrispVirtualDisplay() {
-                noteVirtualOnlyDisconnect(uuid: display.displayUUID)
+                noteVirtualOnlyDisconnect(uuid: snapshot.uuid)
             }
             watchLateDisconnect(snapshot.uuid, displayID: displayID, otherStates: otherStates)
         default:

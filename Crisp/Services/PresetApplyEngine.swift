@@ -242,15 +242,16 @@ final class PresetApplyEngine {
             }
             guard let display = displays.first(where: { $0.presetUUID == uuid && $0.isOnline }) else { continue }
             // Skip if already disconnected via SLS (not in online list).
+            let knownUUID = display.presetUUID
             let result = await toggle.disconnect(display, fromPreset: true, deferStateRestore: true)
             if case .success = result {
                 if preset.canEnterHeadlessOnly {
-                    toggle.noteVirtualOnlyDisconnect(uuid: display.presetUUID)
+                    toggle.noteVirtualOnlyDisconnect(uuid: knownUUID)
                 }
             } else if case .failure(.timedOut) = result {
                 // Timeout can still land; post-apply enumeration decides honestly.
                 if preset.canEnterHeadlessOnly {
-                    toggle.noteVirtualOnlyDisconnect(uuid: display.presetUUID)
+                    toggle.noteVirtualOnlyDisconnect(uuid: knownUUID)
                 }
             } else {
                 Self.log.error("preset disconnect refused for \(uuid, privacy: .public)")

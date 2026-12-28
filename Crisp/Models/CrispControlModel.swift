@@ -825,7 +825,13 @@ enum CrispControlModel {
         if let id = UInt32(selector), let match = displays.first(where: { $0.id == id }) {
             return match
         }
-        return displays.first { $0.uuid?.caseInsensitiveCompare(selector) == .orderedSame }
+        if let byUUID = displays.first(where: { $0.uuid?.caseInsensitiveCompare(selector) == .orderedSame }) {
+            return byUUID
+        }
+        let needle = selector.trimmingCharacters(in: .whitespaces)
+        return displays.first(where: {
+            $0.connected != false && $0.name.trimmingCharacters(in: .whitespaces).caseInsensitiveCompare(needle) == .orderedSame
+        })
     }
     static func target(
         of request: CrispControlRequest, in displays: [CrispControlDisplay]

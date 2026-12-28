@@ -280,10 +280,18 @@ final class VirtualDisplayService: ObservableObject, @unchecked Sendable {
     /// its own desktop space. Safe to call repeatedly.
     @discardableResult
     func ensureExtended(displayID: CGDirectDisplayID) async -> Bool {
+        var ok = true
         if CGDisplayMirrorsDisplay(displayID) != kCGNullDirectDisplay {
-            return await MirrorService.shared.disableMirror(displayID: displayID)
+            ok = await MirrorService.shared.disableMirror(displayID: displayID)
         }
-        return true
+        // WindowServer sometimes mirrors a physical display onto a newly created virtual display instead
+        // of the reverse; break any mirror link that involves this virtual display.
+        for other in CGHelpers.onlineDisplays() where other != displayID {
+            if CGDisplayMirrorsDisplay(other) == displayID {
+                ok = await MirrorService.shared.disableMirror(displayID: other) && ok
+            }
+        }
+        return ok
     }
 
     /// Applies an explicit logical point size + HiDPI on a Crisp virtual display, falling back
@@ -347,11 +355,14 @@ final class VirtualDisplayService: ObservableObject, @unchecked Sendable {
         if enabled {
             if !isActive(configID), !(await create(config: config)) { return false }
             guard let displayID = activeDisplayObjects[configID]?.displayID else { return false }
+            var online = false
             for _ in 0..<30 {
-                if CGDisplayIsOnline(displayID) != 0 { return true }
+                if CGDisplayIsOnline(displayID) != 0 { online = true; break }
                 try? await Task.sleep(nanoseconds: 100_000_000)
             }
-            return false
+            guard online else { return false }
+            _ = await ensureExtended(displayID: displayID)
+            return true
         }
         guard let displayID = activeDisplayObjects[configID]?.displayID else { return true }
         // Another lit display must stay: an active one, or one mirroring this virtual (online but not
