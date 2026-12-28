@@ -22,6 +22,13 @@ enum VirtualDisplayModes {
         let height: Int
     }
 
+    struct ModeEntry: Equatable {
+        let width: Int
+        let height: Int
+        let pixelWidth: Int
+        let refreshRate: Double
+    }
+
     struct LogicalSize: Hashable, Comparable {
         let width: Int
         let height: Int
@@ -122,7 +129,7 @@ enum VirtualDisplayModes {
     /// falls back to 1x for an explicit `hiDPI == true` request (returns nil when unavailable).
     static func bestModeIndex(
         logicalWidth: Int, logicalHeight: Int, isHiDPI: Bool, preferredRefreshRate: Double?,
-        in modes: [(width: Int, height: Int, pixelWidth: Int, refreshRate: Double)]
+        in modes: [ModeEntry]
     ) -> Int? {
         let matches = modes.indices.filter {
             modes[$0].width == logicalWidth && modes[$0].height == logicalHeight

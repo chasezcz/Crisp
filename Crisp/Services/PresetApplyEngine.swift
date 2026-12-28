@@ -300,7 +300,7 @@ final class PresetApplyEngine {
             PresetLayoutPlan.ModeCandidate(width: $0.width, height: $0.height, pixelWidth: $0.pixelWidth, refreshRate: $0.refreshRate)
         }
         if let rot = PresetLayoutPlan.rotationToApply(
-            width: w, height: h, isHiDPI: hiDPI, refreshRate: entry.refreshRate,
+            target: .init(width: w, height: h, isHiDPI: hiDPI, refreshRate: entry.refreshRate ?? 60), rate: entry.refreshRate,
             savedRotation: entry.rotation, currentRotation: currentRot, canRotate: canRotate,
             modes: candidates, allowOneXFallback: true
         ), let targetRot = DisplayRotation(rawValue: rot) {
@@ -441,7 +441,9 @@ final class PresetApplyEngine {
             if MirroredModeService.shared.isActive(for: display.displayID) { continue }
             guard let sourceID = MirrorService.shared.mirrorSource(for: display.displayID),
                   let source = displays.first(where: { $0.displayID == sourceID }) else { continue }
-            result[CrispVirtualDisplayIdentity.canonicalUUID(display.presetUUID)] = CrispVirtualDisplayIdentity.canonicalUUID(source.presetUUID)
+            let targetUUID = CrispVirtualDisplayIdentity.canonicalUUID(display.presetUUID)
+            let sourceUUID = CrispVirtualDisplayIdentity.canonicalUUID(source.presetUUID)
+            result[targetUUID] = sourceUUID
         }
         return result
     }

@@ -60,21 +60,6 @@ final class VirtualDisplayService: ObservableObject, @unchecked Sendable {
             self.startsHiDPI = hiDPI
         }
 
-        enum CodingKeys: String, CodingKey {
-            case id, name, width, height, refreshRate, hiDPI, autoCreate, startsHiDPI
-        }
-
-        init(from decoder: Decoder) throws {
-            let c = try decoder.container(keyedBy: CodingKeys.self)
-            id = try c.decode(UUID.self, forKey: .id)
-            name = try c.decode(String.self, forKey: .name)
-            width = try c.decode(Int.self, forKey: .width)
-            height = try c.decode(Int.self, forKey: .height)
-            refreshRate = try c.decode(Double.self, forKey: .refreshRate)
-            hiDPI = try c.decodeIfPresent(Bool.self, forKey: .hiDPI) ?? true
-            autoCreate = try c.decodeIfPresent(Bool.self, forKey: .autoCreate) ?? true
-            startsHiDPI = try c.decodeIfPresent(Bool.self, forKey: .startsHiDPI)
-        }
     }
 
     static let refreshRateOptions = CrispControlModel.virtualRefreshRates
@@ -174,7 +159,7 @@ final class VirtualDisplayService: ObservableObject, @unchecked Sendable {
     @discardableResult
     private func create(
         config: VirtualDisplayConfig,
-        startMode: (width: Int, height: Int, isHiDPI: Bool, refreshRate: Double?)?
+        startMode: StartMode?
     ) async -> Bool {
         let normalized = normalizedConfig(config)
         let targetLogicalW = startMode?.width ?? normalized.width
@@ -284,10 +269,11 @@ final class VirtualDisplayService: ObservableObject, @unchecked Sendable {
             }
             // Size not in ladder: recreate once with it included, then apply.
             destroy(configID: configID)
-            guard await create(config: config, startMode: (width, height, isHiDPI, refreshRate)) else { return false }
+            let start = StartMode(width: width, height: height, isHiDPI: isHiDPI, refreshRate: refreshRate)
+            guard await create(config: config, startMode: start) else { return false }
             return true
         }
-        return await create(config: config, startMode: (width, height, isHiDPI, refreshRate))
+        return await create(config: config, startMode: StartMode(width: width, height: height, isHiDPI: isHiDPI, refreshRate: refreshRate))
     }
 
     /// Unmirrors a Crisp virtual display from anything it might be mirroring so it lives in
@@ -513,4 +499,13 @@ final class VirtualDisplayService: ObservableObject, @unchecked Sendable {
 
 extension DisplayInfo {
     var presetUUID: String { VirtualDisplayService.shared.presetUUID(of: self) }
+}
+
+extension VirtualDisplayService {
+    struct StartMode {
+        let width: Int
+        let height: Int
+        let isHiDPI: Bool
+        let refreshRate: Double?
+    }
 }

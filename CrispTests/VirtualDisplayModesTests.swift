@@ -39,15 +39,17 @@ final class VirtualDisplayModesTests: XCTestCase {
     }
 
     func testBestModeIndexNeverSubstitutesOneXForHiDPIRequest() {
-        let modes: [(width: Int, height: Int, pixelWidth: Int, refreshRate: Double)] = [
-            (1920, 1200, 1920, 60), (1920, 1200, 3840, 60), (1920, 1200, 3840, 120)
+        let modes: [VirtualDisplayModes.ModeEntry] = [
+            .init(width: 1920, height: 1200, pixelWidth: 1920, refreshRate: 60),
+            .init(width: 1920, height: 1200, pixelWidth: 3840, refreshRate: 60),
+            .init(width: 1920, height: 1200, pixelWidth: 3840, refreshRate: 120)
         ]
         XCTAssertEqual(
             VirtualDisplayModes.bestModeIndex(logicalWidth: 1920, logicalHeight: 1200, isHiDPI: true,
                                               preferredRefreshRate: 60, in: modes),
             1
         )
-        let onlyOneX: [(width: Int, height: Int, pixelWidth: Int, refreshRate: Double)] = [(1920, 1200, 1920, 60)]
+        let onlyOneX = [VirtualDisplayModes.ModeEntry(width: 1920, height: 1200, pixelWidth: 1920, refreshRate: 60)]
         XCTAssertNil(VirtualDisplayModes.bestModeIndex(logicalWidth: 1920, logicalHeight: 1200, isHiDPI: true,
                                                        preferredRefreshRate: 60, in: onlyOneX))
     }

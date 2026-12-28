@@ -143,7 +143,8 @@ struct SavePresetForm: View {
     }
 
     private var headlessDetail: String? {
-        headlessOnly ? String(localized: "Only keeps virtual displays on; restores physical screens on quit or Ctrl-Opt-Cmd shortcuts") : nil
+        guard headlessOnly else { return nil }
+        return String(localized: "Only keeps virtual displays on; restores physical screens on quit or Ctrl-Opt-Cmd shortcuts")
     }
 
     private var selectedSwatch: Color {

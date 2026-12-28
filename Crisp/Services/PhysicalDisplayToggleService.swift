@@ -180,6 +180,30 @@ final class PhysicalDisplayToggleService: ObservableObject {
     /// intermediate refreshes by re-disabling a display the preset is about to use.
     var presetBatchInProgress = false
 
+    private var restoreInFlight = false
+
+    private var screensAsleep = false
+
+    private var lastWake: DispatchTime?
+
+    private static let wakeSettleSpan = 15.0
+
+    private static let wakeSettleRepolls = 40
+
+    private static let settleRepollInterval: UInt64 = 100_000_000
+
+    private static let settleRepolls = 10
+
+    private var lingeringSleepGuard: CGVirtualDisplay?
+
+    private var strandedRecoveryInFlight = false
+
+    private var pendingPassModes: [DisplayState]?
+
+    private var baselineModes: [DisplayState] = []
+
+    private var reapplyInFlight: Set<String> = []
+
     func noteVirtualOnlyDisconnect(uuid: String) {
         guard !virtualOnlySessionUUIDs.contains(uuid) else { return }
         virtualOnlySessionUUIDs.insert(uuid)
@@ -811,277 +835,6 @@ final class PhysicalDisplayToggleService: ObservableObject {
         return nil
     }
 
-    // MARK: - Reconcile / Wake restore
-
-    /// Re-applies a remembered disconnect once its display is back online (reboot, replug, or
-    /// macOS re-enabling it) so it doesn't have to be redone by hand every boot (issue #93);
-    /// drops the record if it can't take, so the list never claims a lit display is
-    /// disconnected. See docs/display-notes.md (reconcile).
-    func reconcile() {
-        guard !presetBatchInProgress, !disconnected.isEmpty else { return }
-        let onlineIDs = onlineDisplayIDs()
-        let onlineUUIDs = Set(onlineIDs.map { uuid(for: $0) })
-        let resurfaced = disconnected.filter { onlineUUIDs.contains($0.uuid) }
-        guard !resurfaced.isEmpty else {
-            // Baseline for restoreStates: a resolution picked in between is what goes back, not a stale one.
-            baselineModes = currentStates()
-            return
-        }
-        // Intel has no working disconnect to re-apply; forget the record and keep the UI honest.
-        guard isSupported else {
-            disconnected.removeAll { onlineUUIDs.contains($0.uuid) }
-            saveDesired()
-            return
-        }
-        // A live blink or reconnect is already putting this display back online on purpose.
-        let pending = resurfaced.filter {
-            !reapplyInFlight.contains($0.uuid)
-                && !softReconnectInFlight.contains($0.uuid)
-                && !reconnectInFlight.contains($0.uuid)
-                && !awaitingLateCommit.contains($0.uuid)
-        }
-        guard !pending.isEmpty else { return }
-        let leaving = Set(onlineIDs.filter { id in
-            let displayUUID = uuid(for: id)
-            return pending.contains { $0.uuid == displayUUID }
-        })
-        pendingPassModes = (baselineModes.isEmpty ? currentStates() : baselineModes)
-            .filter { !leaving.contains($0.id) }
-        for record in pending {
-            reapplyInFlight.insert(record.uuid)
-            Task { [weak self] in
-                guard let self else { return }
-                await self.reapplyRemembered(record.uuid)
-                self.reapplyInFlight.remove(record.uuid)
-            }
-        }
-    }
-
-    /// Displays whose remembered disconnect is mid-reapply, so a reconfiguration burst can't
-    /// stack a second attempt on the same display.
-    private var reapplyInFlight: Set<String> = []
-
-    /// The other displays' modes as of the last refresh with no remembered display online:
-    /// the arrangement WindowServer puts back once the remembered display goes off again.
-    /// Must be captured before the reapply, not live inside it (measured, not reasoned: #101).
-    /// See docs/display-notes.md (restoreStates).
-    private var baselineModes: [DisplayState] = []
-
-    /// One restore snapshot per reconcile pass, not one per record (two records each taking
-    /// their own landed the same restore twice, 19ms apart).
-    private var pendingPassModes: [DisplayState]?
-
-    /// Starts this pass's one restore, once a disable has actually moved things (restoreStates'
-    /// window is finite).
-    private func startPassRestoreIfNeeded() {
-        guard let states = pendingPassModes else { return }
-        pendingPassModes = nil
-        Task { [weak self] in await self?.restoreStates(states) }
-    }
-
-    /// One display's half of reconcile: put it back the way the user left it, or forget it.
-    private func reapplyRemembered(_ recordUUID: String) async {
-        guard !reconnectInFlight.contains(recordUUID) else { return }
-        guard let liveID = onlineDisplayIDs().first(where: { uuid(for: $0) == recordUUID })
-        else { return }  // gone again by itself; the record still stands for next time
-        let refused = wouldLeaveNoActiveDisplay(liveID)
-        Self.log.notice("remembered disconnect for \(recordUUID, privacy: .public) id \(liveID, privacy: .public): \(refused ? "refused, it is the last active display" : "re-applying", privacy: .public)")
-        var stillOnline = true
-        var timedOut = false
-        if !refused {
-            // Same arrangement-move risk as disconnect() (#108); restore targets the modes
-            // from before the display resurfaced (baselineModes), not the ones its own enable produced.
-            if case .failure(.timedOut) = await setEnabled(false, displayID: liveID) {
-                timedOut = true
-            }
-            // Started before the verify below (which can hold for seconds) so the visible flip
-            // stays short; a no-op if nothing actually moved.
-            startPassRestoreIfNeeded()
-            // Settled by enumeration, not the transaction's result (see verifyBackOnline). 4s
-            // window matches softReconnect's, for the same display-link-handshake reason.
-            stillOnline = !(await verifyOffline(displayID: liveID, timeout: 4.0))
-            if stillOnline {
-                // Confirmed with a second, longer look before letting the record go: #33 had
-                // WindowServer hold a commit for 29.5s after a reported failure.
-                stillOnline = !(await verifyOffline(displayID: liveID, timeout: 2.0))
-            }
-        }
-        guard let idx = disconnected.firstIndex(where: { $0.uuid == recordUUID }) else { return }
-        if stillOnline, !timedOut, onlineDisplayIDs().contains(liveID) {
-            // Still lit: forget the record, so the list never claims a display is disconnected
-            // while the user is looking at it. Exception: after a timeout (not evidence the
-            // change failed, see ToggleError.timedOut) the record stays for the next refresh to
-            // decide, since #33 shows a commit can still land 29.5s later.
-            Self.log.notice("record dropped for \(recordUUID, privacy: .public) id \(liveID, privacy: .public): still lit")
-            if refused { park(disconnected[idx]) }
-            disconnected.remove(at: idx)
-        } else {
-            // Off (regardless of what the transaction reported) is decided the same way:
-            // dropping the record here would strand the display with no way back through the UI.
-            disconnected[idx].displayID = liveID
-        }
-        saveDesired()
-    }
-
-    /// Guards against overlapping recovery runs from reconfiguration-callback bursts, same
-    /// as restoreInFlight below for restoreIfNoActiveDisplay.
-    private var strandedRecoveryInFlight = false
-
-    /// Sleep guard parked by a softReconnect whose display never verifiably returned, keeping a
-    /// lid-closed portable awake so recovery can keep retrying. Released once every marked
-    /// display resolves, or adopted by the next blink.
-    private var lingeringSleepGuard: CGVirtualDisplay?
-
-    /// Recovery for a softReconnect the app died mid-toggle on (crash, force-quit): the
-    /// dead-man markers name exactly the stranded displays. Cheap no-op unless a marker is
-    /// set; skips any display whose blink is live right now. See docs/display-notes.md
-    /// (softReconnect).
-    func recoverStrandedSoftReconnect() async {
-        // Also runs with only a parked guard left; the release at the bottom is its only way out.
-        guard isSupported, !strandedRecoveryInFlight,
-              !pendingSoftReconnectUUIDs().isEmpty || lingeringSleepGuard != nil
-        else { return }
-        strandedRecoveryInFlight = true
-        defer { strandedRecoveryInFlight = false }
-        for markedUUID in pendingSoftReconnectUUIDs() {
-            // Re-checked per iteration: a blink can start for this display while we're awaiting.
-            guard !softReconnectInFlight.contains(markedUUID) else { continue }
-            guard let targetID = allDisplaysIncludingDisabled().first(where: { uuid(for: $0) == markedUUID }) else {
-                // Gone entirely: a physical replug brings it back on its own.
-                removePendingSoftReconnect(markedUUID)
-                continue
-            }
-            if onlineDisplayIDs().contains(targetID) {
-                // Recovered normally (or a previous sweep already brought it back).
-                removePendingSoftReconnect(markedUUID)
-                continue
-            }
-            var recovered = false
-            for _ in 0..<3 {
-                // Never trust the API result alone (see verifyBackOnline): a lying "success" is
-                // exactly how a clamshell-sleep interruption erased a marker while still disabled.
-                if case .success = await setEnabled(true, displayID: targetID),
-                   await verifyBackOnline(uuid: markedUUID) {
-                    recovered = true
-                    break
-                }
-                try? await Task.sleep(nanoseconds: 300_000_000)
-            }
-            if !recovered { await reenableUnintentionallyDisabled() }
-            // Cleared only if verifiably back; otherwise the marker stays for the next retry.
-            if recovered || onlineDisplayIDs().contains(targetID) {
-                removePendingSoftReconnect(markedUUID)
-            }
-        }
-        // Released once no marker remains: every marked display is back online or gone.
-        if lingeringSleepGuard != nil, pendingSoftReconnectUUIDs().isEmpty {
-            lingeringSleepGuard = nil
-        }
-    }
-
-    /// Re-poll count/interval before committing to a restore: the count is per-process and can
-    /// trail reality by up to ~150ms (issue #117), so a single sample is unreliable.
-    /// See docs/display-notes.md (restoreIfNoActiveDisplay).
-    private static let settleRepolls = 10
-    private static let settleRepollInterval: UInt64 = 100_000_000
-
-    /// The bound near a wake, and how near counts. A monitor coming out of standby at a
-    /// wake can take seconds to enumerate: on #168 a DSC panel over USB-C came online
-    /// about 250 ms after the ten re-polls had given up. Forty re-polls give the rescue
-    /// about 6 s, the window softReconnect gives a link handshake (4 s and its 2 s last
-    /// look). Only near a wake, so an undock while awake keeps its ~4 s of dark; 15 s is
-    /// about as long as the wake chain's passes run.
-    private static let wakeSettleRepolls = 40
-    private static let wakeSettleSpan = 15.0
-
-    /// Stamped on every didWake and screensDidWake.
-    private var lastWake: DispatchTime?
-    /// Set by willSleep and screensDidSleep, cleared by the next wake. A DarkWake posts
-    /// neither wake notification, so the rescue stays down through it too.
-    private var screensAsleep = false
-
-    /// Read on every pass rather than once: the wake notification can land after the
-    /// first callback of that wake has already started the settle.
-    private func repollLimit(askedAt asked: DispatchTime) -> Int {
-        guard let lastWake, lastWake + Self.wakeSettleSpan > asked else { return Self.settleRepolls }
-        return Self.wakeSettleRepolls
-    }
-
-    /// Guards against overlapping restore attempts from reconfiguration-callback bursts.
-    private var restoreInFlight = false
-
-    /// The blackout rescue: a physical unplug bypasses disconnect()'s last-screen guard
-    /// entirely (built-in disabled via Crisp + cable pulled = zero active, and macOS won't
-    /// re-enable it), so this brings back a still-attached disconnected display, built-in
-    /// first. Grew a layer per desk shape (#91, #99, #106, #117, #112).
-    /// See docs/display-notes.md (restoreIfNoActiveDisplay).
-    func restoreIfNoActiveDisplay() {
-        guard isSupported, !disconnected.isEmpty else { return }
-        // An active Crisp virtual display means a remote/session screen IS lit: never undo
-        // the user's or preset's virtual-only layout. If that virtual later dies, active
-        // count becomes 0 and the rescue below brings the physical monitors back.
-        if hasLiveCrispVirtualDisplay() {
-            Self.log.notice("restore stands down: a Crisp virtual display is live and active")
-            return
-        }
-        // Every stand-down is logged: a dark-desk capture otherwise can't tell "never asked"
-        // from "asked and refused" (issue #92).
-        let active = phantomAwareActiveDisplayCount()
-        guard !restoreInFlight, active == 0 else {
-            Self.log.notice("restore asked with \(self.disconnected.count, privacy: .public) record(s): \(active, privacy: .public) active display(s), in flight \(self.restoreInFlight, privacy: .public), standing down")
-            return
-        }
-        restoreInFlight = true
-        let asked = DispatchTime.now()
-        Task { [weak self] in
-            try? await Task.sleep(nanoseconds: 2_000_000_000)
-            guard let self else { return }
-            defer { self.restoreInFlight = false }
-            // Re-polled, not watched: the count trails reality (#117) and is unreliable during a
-            // display sleep. Near a wake the bound is wakeSettleRepolls (#168).
-            var settled = self.phantomAwareActiveDisplayCount()
-            var repolls = 0
-            while settled == 0, repolls < self.repollLimit(askedAt: asked) {
-                try? await Task.sleep(nanoseconds: Self.settleRepollInterval)
-                guard !Task.isCancelled else { return }
-                settled = self.phantomAwareActiveDisplayCount()
-                repolls += 1
-            }
-            guard settled == 0 else {
-                Self.log.notice("restore settled: \(settled, privacy: .public) active display(s) after 2 s and \(repolls, privacy: .public) re-poll(s), standing down")
-                return
-            }
-            // A lid close takes the built-in away about 5 s before Clamshell Sleep: an enable
-            // then reports success and WindowServer keeps the display off until logout (#246).
-            guard !self.screensAsleep else {
-                Self.log.notice("screens asleep, restore stands down: \(self.disconnected.count, privacy: .public) record(s) kept")
-                return
-            }
-            // Logged because every screen is black here: distinguishes a Crisp restore from
-            // macOS re-probing on its own (#91).
-            Self.log.notice("no active display, restoring from \(self.disconnected.count, privacy: .public) record(s) after 2 s and \(repolls, privacy: .public) re-poll(s)")
-            // Records that fail to re-resolve fall back to their last-known ID rather than
-            // being dropped: SLSConfigureDisplayEnabled still honors a stale ID for attached
-            // hardware in this state. Built-in tried first (flag from disconnect time; a live
-            // query is unreliable here).
-            let candidates = self.disconnected
-                .map { record in (record, self.resolveCurrentID(for: record) ?? record.displayID) }
-                .sorted { self.wasBuiltin($0.0, id: $0.1) && !self.wasBuiltin($1.0, id: $1.1) }
-            for (record, _) in candidates {
-                // macOS re-probes on its own and often wins the race; stop as soon as anything's back.
-                guard !self.screensAsleep, self.phantomAwareActiveDisplayCount() == 0 else { return }
-                guard case .success = await self.reconnect(uuid: record.uuid, byUser: false) else { continue }
-                self.park(record)
-                // Not proof of recovery (see verifyBackOnline): only enumeration ends the
-                // restore; otherwise move to the next record.
-                for _ in 0..<20 {
-                    if self.phantomAwareActiveDisplayCount() > 0 { return }
-                    try? await Task.sleep(nanoseconds: 100_000_000)
-                }
-            }
-        }
-    }
-
     // MARK: - Parked record and the Tools switch (#202)
 
     /// A built-in Disconnect the rescue (or a refused re-apply) had to undo, kept so the next
@@ -1186,6 +939,234 @@ final class PhysicalDisplayToggleService: ObservableObject {
         // Nothing is disconnected yet; this only seeds the "Disconnected" UI. The first
         // refresh after launch re-applies it through reconcile(), where the safety rails are.
     }
+}
+
+// MARK: - Reconcile / Wake restore
+
+extension PhysicalDisplayToggleService {
+// MARK: - Reconcile / Wake restore
+
+/// Re-applies a remembered disconnect once its display is back online (reboot, replug, or
+/// macOS re-enabling it) so it doesn't have to be redone by hand every boot (issue #93);
+/// drops the record if it can't take, so the list never claims a lit display is
+/// disconnected. See docs/display-notes.md (reconcile).
+func reconcile() {
+    guard !presetBatchInProgress, !disconnected.isEmpty else { return }
+    let onlineIDs = onlineDisplayIDs()
+    let onlineUUIDs = Set(onlineIDs.map { uuid(for: $0) })
+    let resurfaced = disconnected.filter { onlineUUIDs.contains($0.uuid) }
+    guard !resurfaced.isEmpty else {
+        // Baseline for restoreStates: a resolution picked in between is what goes back, not a stale one.
+        baselineModes = currentStates()
+        return
+    }
+    // Intel has no working disconnect to re-apply; forget the record and keep the UI honest.
+    guard isSupported else {
+        disconnected.removeAll { onlineUUIDs.contains($0.uuid) }
+        saveDesired()
+        return
+    }
+    // A live blink or reconnect is already putting this display back online on purpose.
+    let pending = resurfaced.filter {
+        !reapplyInFlight.contains($0.uuid)
+            && !softReconnectInFlight.contains($0.uuid)
+            && !reconnectInFlight.contains($0.uuid)
+            && !awaitingLateCommit.contains($0.uuid)
+    }
+    guard !pending.isEmpty else { return }
+    let leaving = Set(onlineIDs.filter { id in
+        let displayUUID = uuid(for: id)
+        return pending.contains { $0.uuid == displayUUID }
+    })
+    pendingPassModes = (baselineModes.isEmpty ? currentStates() : baselineModes)
+        .filter { !leaving.contains($0.id) }
+    for record in pending {
+        reapplyInFlight.insert(record.uuid)
+        Task { [weak self] in
+            guard let self else { return }
+            await self.reapplyRemembered(record.uuid)
+            self.reapplyInFlight.remove(record.uuid)
+        }
+    }
+}
+
+/// Starts this pass's one restore, once a disable has actually moved things (restoreStates'
+/// window is finite).
+private func startPassRestoreIfNeeded() {
+    guard let states = pendingPassModes else { return }
+    pendingPassModes = nil
+    Task { [weak self] in await self?.restoreStates(states) }
+}
+
+/// One display's half of reconcile: put it back the way the user left it, or forget it.
+private func reapplyRemembered(_ recordUUID: String) async {
+    guard !reconnectInFlight.contains(recordUUID) else { return }
+    guard let liveID = onlineDisplayIDs().first(where: { uuid(for: $0) == recordUUID })
+    else { return }  // gone again by itself; the record still stands for next time
+    let refused = wouldLeaveNoActiveDisplay(liveID)
+    Self.log.notice("remembered disconnect for \(recordUUID, privacy: .public) id \(liveID, privacy: .public): \(refused ? "refused, it is the last active display" : "re-applying", privacy: .public)")
+    var stillOnline = true
+    var timedOut = false
+    if !refused {
+        // Same arrangement-move risk as disconnect() (#108); restore targets the modes
+        // from before the display resurfaced (baselineModes), not the ones its own enable produced.
+        if case .failure(.timedOut) = await setEnabled(false, displayID: liveID) {
+            timedOut = true
+        }
+        // Started before the verify below (which can hold for seconds) so the visible flip
+        // stays short; a no-op if nothing actually moved.
+        startPassRestoreIfNeeded()
+        // Settled by enumeration, not the transaction's result (see verifyBackOnline). 4s
+        // window matches softReconnect's, for the same display-link-handshake reason.
+        stillOnline = !(await verifyOffline(displayID: liveID, timeout: 4.0))
+        if stillOnline {
+            // Confirmed with a second, longer look before letting the record go: #33 had
+            // WindowServer hold a commit for 29.5s after a reported failure.
+            stillOnline = !(await verifyOffline(displayID: liveID, timeout: 2.0))
+        }
+    }
+    guard let idx = disconnected.firstIndex(where: { $0.uuid == recordUUID }) else { return }
+    if stillOnline, !timedOut, onlineDisplayIDs().contains(liveID) {
+        // Still lit: forget the record, so the list never claims a display is disconnected
+        // while the user is looking at it. Exception: after a timeout (not evidence the
+        // change failed, see ToggleError.timedOut) the record stays for the next refresh to
+        // decide, since #33 shows a commit can still land 29.5s later.
+        Self.log.notice("record dropped for \(recordUUID, privacy: .public) id \(liveID, privacy: .public): still lit")
+        if refused { park(disconnected[idx]) }
+        disconnected.remove(at: idx)
+    } else {
+        // Off (regardless of what the transaction reported) is decided the same way:
+        // dropping the record here would strand the display with no way back through the UI.
+        disconnected[idx].displayID = liveID
+    }
+    saveDesired()
+}
+
+/// Recovery for a softReconnect the app died mid-toggle on (crash, force-quit): the
+/// dead-man markers name exactly the stranded displays. Cheap no-op unless a marker is
+/// set; skips any display whose blink is live right now. See docs/display-notes.md
+/// (softReconnect).
+func recoverStrandedSoftReconnect() async {
+    // Also runs with only a parked guard left; the release at the bottom is its only way out.
+    guard isSupported, !strandedRecoveryInFlight,
+          !pendingSoftReconnectUUIDs().isEmpty || lingeringSleepGuard != nil
+    else { return }
+    strandedRecoveryInFlight = true
+    defer { strandedRecoveryInFlight = false }
+    for markedUUID in pendingSoftReconnectUUIDs() {
+        // Re-checked per iteration: a blink can start for this display while we're awaiting.
+        guard !softReconnectInFlight.contains(markedUUID) else { continue }
+        guard let targetID = allDisplaysIncludingDisabled().first(where: { uuid(for: $0) == markedUUID }) else {
+            // Gone entirely: a physical replug brings it back on its own.
+            removePendingSoftReconnect(markedUUID)
+            continue
+        }
+        if onlineDisplayIDs().contains(targetID) {
+            // Recovered normally (or a previous sweep already brought it back).
+            removePendingSoftReconnect(markedUUID)
+            continue
+        }
+        var recovered = false
+        for _ in 0..<3 {
+            // Never trust the API result alone (see verifyBackOnline): a lying "success" is
+            // exactly how a clamshell-sleep interruption erased a marker while still disabled.
+            if case .success = await setEnabled(true, displayID: targetID),
+               await verifyBackOnline(uuid: markedUUID) {
+                recovered = true
+                break
+            }
+            try? await Task.sleep(nanoseconds: 300_000_000)
+        }
+        if !recovered { await reenableUnintentionallyDisabled() }
+        // Cleared only if verifiably back; otherwise the marker stays for the next retry.
+        if recovered || onlineDisplayIDs().contains(targetID) {
+            removePendingSoftReconnect(markedUUID)
+        }
+    }
+    // Released once no marker remains: every marked display is back online or gone.
+    if lingeringSleepGuard != nil, pendingSoftReconnectUUIDs().isEmpty {
+        lingeringSleepGuard = nil
+    }
+}
+
+/// Read on every pass rather than once: the wake notification can land after the
+/// first callback of that wake has already started the settle.
+private func repollLimit(askedAt asked: DispatchTime) -> Int {
+    guard let lastWake, lastWake + Self.wakeSettleSpan > asked else { return Self.settleRepolls }
+    return Self.wakeSettleRepolls
+}
+
+/// The blackout rescue: a physical unplug bypasses disconnect()'s last-screen guard
+/// entirely (built-in disabled via Crisp + cable pulled = zero active, and macOS won't
+/// re-enable it), so this brings back a still-attached disconnected display, built-in
+/// first. Grew a layer per desk shape (#91, #99, #106, #117, #112).
+/// See docs/display-notes.md (restoreIfNoActiveDisplay).
+func restoreIfNoActiveDisplay() {
+    guard isSupported, !disconnected.isEmpty else { return }
+    // An active Crisp virtual display means a remote/session screen IS lit: never undo
+    // the user's or preset's virtual-only layout. If that virtual later dies, active
+    // count becomes 0 and the rescue below brings the physical monitors back.
+    if hasLiveCrispVirtualDisplay() {
+        Self.log.notice("restore stands down: a Crisp virtual display is live and active")
+        return
+    }
+    // Every stand-down is logged: a dark-desk capture otherwise can't tell "never asked"
+    // from "asked and refused" (issue #92).
+    let active = phantomAwareActiveDisplayCount()
+    guard !restoreInFlight, active == 0 else {
+        Self.log.notice("restore asked with \(self.disconnected.count, privacy: .public) record(s): \(active, privacy: .public) active display(s), in flight \(self.restoreInFlight, privacy: .public), standing down")
+        return
+    }
+    restoreInFlight = true
+    let asked = DispatchTime.now()
+    Task { [weak self] in
+        try? await Task.sleep(nanoseconds: 2_000_000_000)
+        guard let self else { return }
+        defer { self.restoreInFlight = false }
+        // Re-polled, not watched: the count trails reality (#117) and is unreliable during a
+        // display sleep. Near a wake the bound is wakeSettleRepolls (#168).
+        var settled = self.phantomAwareActiveDisplayCount()
+        var repolls = 0
+        while settled == 0, repolls < self.repollLimit(askedAt: asked) {
+            try? await Task.sleep(nanoseconds: Self.settleRepollInterval)
+            guard !Task.isCancelled else { return }
+            settled = self.phantomAwareActiveDisplayCount()
+            repolls += 1
+        }
+        guard settled == 0 else {
+            Self.log.notice("restore settled: \(settled, privacy: .public) active display(s) after 2 s and \(repolls, privacy: .public) re-poll(s), standing down")
+            return
+        }
+        // A lid close takes the built-in away about 5 s before Clamshell Sleep: an enable
+        // then reports success and WindowServer keeps the display off until logout (#246).
+        guard !self.screensAsleep else {
+            Self.log.notice("screens asleep, restore stands down: \(self.disconnected.count, privacy: .public) record(s) kept")
+            return
+        }
+        // Logged because every screen is black here: distinguishes a Crisp restore from
+        // macOS re-probing on its own (#91).
+        Self.log.notice("no active display, restoring from \(self.disconnected.count, privacy: .public) record(s) after 2 s and \(repolls, privacy: .public) re-poll(s)")
+        // Records that fail to re-resolve fall back to their last-known ID rather than
+        // being dropped: SLSConfigureDisplayEnabled still honors a stale ID for attached
+        // hardware in this state. Built-in tried first (flag from disconnect time; a live
+        // query is unreliable here).
+        let candidates = self.disconnected
+            .map { record in (record, self.resolveCurrentID(for: record) ?? record.displayID) }
+            .sorted { self.wasBuiltin($0.0, id: $0.1) && !self.wasBuiltin($1.0, id: $1.1) }
+        for (record, _) in candidates {
+            // macOS re-probes on its own and often wins the race; stop as soon as anything's back.
+            guard !self.screensAsleep, self.phantomAwareActiveDisplayCount() == 0 else { return }
+            guard case .success = await self.reconnect(uuid: record.uuid, byUser: false) else { continue }
+            self.park(record)
+            // Not proof of recovery (see verifyBackOnline): only enumeration ends the
+            // restore; otherwise move to the next record.
+            for _ in 0..<20 {
+                if self.phantomAwareActiveDisplayCount() > 0 { return }
+                try? await Task.sleep(nanoseconds: 100_000_000)
+            }
+        }
+    }
+}
 }
 
 // MARK: - Built-in display shortcut

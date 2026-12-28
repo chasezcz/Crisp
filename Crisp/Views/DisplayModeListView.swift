@@ -546,7 +546,7 @@ struct ResolutionSliderBlock: View {
     /// External displays only: built-ins already scale via System Settings.
     @ViewBuilder
     private var smoothScaling: some View {
-        if !display.isBuiltin && !isCrispVirtual {
+        if !display.isBuiltin && !VirtualDisplayService.shared.isVirtualDisplay(display.displayID) {
             smoothScalingSection
         }
     }

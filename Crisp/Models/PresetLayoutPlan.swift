@@ -26,6 +26,17 @@ enum PresetLayoutPlan {
         let pixelWidth: Int
         let refreshRate: Double
         var isHiDPI: Bool { pixelWidth > width }
+
+        init(width: Int, height: Int, pixelWidth: Int, refreshRate: Double) {
+            self.width = width
+            self.height = height
+            self.pixelWidth = pixelWidth
+            self.refreshRate = refreshRate
+        }
+
+        init(width: Int, height: Int, isHiDPI: Bool, refreshRate: Double) {
+            self.init(width: width, height: height, pixelWidth: isHiDPI ? width * 2 : width, refreshRate: refreshRate)
+        }
     }
 
     // MARK: - Rotation helpers
@@ -51,7 +62,7 @@ enum PresetLayoutPlan {
     ///   otherwise try turning perpendicular (rescues presets saved in portrait whose rotation
     ///   got lost back to landscape).
     static func rotationToApply(
-        width w: Int, height h: Int, isHiDPI hiDPI: Bool, refreshRate: Double?,
+        target: ModeCandidate, rate: Double?,
         savedRotation: Int?, currentRotation: Int, canRotate: Bool,
         modes: [ModeCandidate], allowOneXFallback: Bool
     ) -> Int? {
@@ -60,7 +71,8 @@ enum PresetLayoutPlan {
         if let explicit {
             return explicit == currentRot ? nil : explicit
         }
-        if bestModeIndex(w: w, h: h, hiDPI: hiDPI, rate: refreshRate, in: modes, allowOneXFallback: allowOneXFallback) != nil {
+        if bestModeIndex(w: target.width, h: target.height, hiDPI: target.isHiDPI, rate: rate,
+                         in: modes, allowOneXFallback: allowOneXFallback) != nil {
             return nil
         }
         if canRotate {
@@ -70,7 +82,7 @@ enum PresetLayoutPlan {
                 let newPW = Int((Double(m.height) * scale).rounded())
                 return ModeCandidate(width: m.height, height: m.width, pixelWidth: max(m.height, newPW), refreshRate: m.refreshRate)
             }
-            if bestModeIndex(w: w, h: h, hiDPI: hiDPI, rate: refreshRate,
+            if bestModeIndex(w: target.width, h: target.height, hiDPI: target.isHiDPI, rate: rate,
                              in: rotatedModes, allowOneXFallback: allowOneXFallback) != nil {
                 return otherRot
             }
