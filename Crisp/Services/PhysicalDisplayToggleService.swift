@@ -16,6 +16,7 @@ final class PhysicalDisplayToggleService: ObservableObject {
     private init() {
         loadDesired()
         loadParked()
+        loadVirtualOnlySession()
         observeSleepAndWake()
     }
 
@@ -45,6 +46,8 @@ final class PhysicalDisplayToggleService: ObservableObject {
         /// For the built-in: UUIDs of the externals lit when it was disconnected, so a parked
         /// record knows which dock to re-apply on (#202). Optional for the same reason as isBuiltin.
         var companions: [String]?
+        /// Rotation in degrees right before disconnect, restored on reconnect (nil = unknown).
+        var rotation: Double?
         var id: String { uuid }
     }
 
@@ -146,9 +149,127 @@ final class PhysicalDisplayToggleService: ObservableObject {
     }
 
     /// True if disconnecting `display` now would leave no *viewable* screen. Virtual displays
-    /// don't count: a headless virtual left alone still blacks out the physical machine.
+    /// Crisp's OWN virtual displays are a supported target for remote sessions: when at least one
+    /// is online and active, disconnecting the last physical display is allowed (in presets and
+    /// manually). Other virtual screens still never count, and without any live Crisp virtual
+    /// display the last-physical-screen protection stays intact.
     func wouldLeaveNoActiveDisplay(_ displayID: CGDirectDisplayID) -> Bool {
-        CGDisplayIsActive(displayID) != 0 && physicalActiveDisplayCount() <= 1
+        guard CGDisplayIsActive(displayID) != 0 else { return false }
+        if hasLiveCrispVirtualDisplay() { return false }
+        return physicalActiveDisplayCount() <= 1
+    }
+
+    /// True when at least one Crisp-managed virtual display is currently online and active.
+    /// Checks `CGDisplayIsActive` and `CGDisplayIsOnline` directly so a torn-down or phantom
+    /// virtual display never suppresses blackout rescue.
+    func hasLiveCrispVirtualDisplay() -> Bool {
+        for id in CGHelpers.onlineDisplays() where VirtualDisplayService.shared.isVirtualDisplay(id) {
+            if CGDisplayIsActive(id) != 0, CGDisplayCopyDisplayMode(id) != nil { return true }
+        }
+        return false
+    }
+
+    // MARK: - Virtual-only session lifecycle (never survive app relaunch)
+
+    /// UUIDs of physical displays disconnected into a virtual-only arrangement.
+    /// Persisted only as a crash-safety marker so the NEXT Crisp launch can restore them
+    /// before anything else; a normal quit restores them immediately and clears it.
+    private var virtualOnlySessionUUIDs: Set<String> = []
+    private let virtualOnlySessionKey = "crisp.VirtualOnlySessionUUIDs"
+    /// Set during PresetService.applyConnection so reconcile() does not race the batch's own
+    /// intermediate refreshes by re-disabling a display the preset is about to use.
+    var presetBatchInProgress = false
+
+    func noteVirtualOnlyDisconnect(uuid: String) {
+        guard !virtualOnlySessionUUIDs.contains(uuid) else { return }
+        virtualOnlySessionUUIDs.insert(uuid)
+        saveVirtualOnlySession()
+    }
+
+    func clearVirtualOnlyState() {
+        guard !virtualOnlySessionUUIDs.isEmpty else { return }
+        virtualOnlySessionUUIDs.removeAll()
+        saveVirtualOnlySession()
+    }
+
+    private func saveVirtualOnlySession() {
+        UserDefaults.standard.set(Array(virtualOnlySessionUUIDs).sorted(), forKey: virtualOnlySessionKey)
+    }
+
+    private func loadVirtualOnlySession() {
+        if let saved = UserDefaults.standard.stringArray(forKey: virtualOnlySessionKey) {
+            virtualOnlySessionUUIDs = Set(saved)
+        }
+    }
+
+    /// At Crisp launch: if the previous session ended while physical displays were disabled
+    /// for a virtual-only setup (quit race or crash), turn them all back on first.
+    /// Never leaves a relaunched Crisp on an empty physical desktop by old memory alone.
+    func restoreVirtualOnlySessionAtLaunchIfNeeded() async {
+        let pending = virtualOnlySessionUUIDs
+        guard !pending.isEmpty else { return }
+        Self.log.notice("launch: restoring \(pending.count, privacy: .public) display(s) disabled in a prior virtual-only session")
+        await restoreVirtualOnlyPhysicalDisplays()
+    }
+
+    /// Reconnects every physical display that was turned off as part of a virtual-only
+    /// arrangement, drops their disconnect records, and clears the session marker.
+    @discardableResult
+    func restoreVirtualOnlyPhysicalDisplays() async -> Bool {
+        guard isSupported else { return false }
+        let targetUUIDs = virtualOnlySessionUUIDs
+        guard !targetUUIDs.isEmpty else { return true }
+        var allOk = true
+        for uuid in targetUUIDs.sorted() {
+            guard disconnected.contains(where: { $0.uuid == uuid }) else { continue }
+            let result = await performReconnect(uuid: uuid, byUser: true)
+            if case .success = result {
+                continue
+            }
+            // Fallback by UUID against SLSGetDisplayList in case the record's ID was reassigned.
+            if let liveID = resolveCurrentID(for: disconnected.first { $0.uuid == uuid }!) {
+                if case .success = await setEnabled(true, displayID: liveID) {
+                    disconnected.removeAll { $0.uuid == uuid }
+                    saveDesired()
+                    continue
+                }
+            }
+            allOk = false
+        }
+        if allOk {
+            clearVirtualOnlyState()
+        } else {
+            // Keep only failures in the marker; drop successful ones.
+            virtualOnlySessionUUIDs = Set(disconnected.map(\.uuid).filter { targetUUIDs.contains($0) })
+            saveVirtualOnlySession()
+        }
+        return allOk
+    }
+
+    /// Synchronous best-effort teardown from `applicationWillTerminate`: blocks on the
+    /// SkyLight enable transaction briefly so macOS turns physical panels back on before
+    /// `destroyAll()` tears down virtual screens. Without this, quitting Crisp during a
+    /// virtual-only session would destroy the virtual screen AND leave physical screens off.
+    func restoreVirtualOnlyPhysicalDisplaysSynchronously() {
+        guard isSupported, !virtualOnlySessionUUIDs.isEmpty else { return }
+        let ids: [CGDirectDisplayID] = allDisplaysIncludingDisabled().filter { id in
+            virtualOnlySessionUUIDs.contains(uuid(for: id)) && !onlineDisplayIDs().contains(id)
+        }
+        // Pure synchronous transaction on this thread: never blocks on MainActor hops or
+        // async locks from inside applicationWillTerminate.
+        if !ids.isEmpty {
+            var config: CGDisplayConfigRef?
+            if CGBeginDisplayConfiguration(&config) == .success, let cfg = config {
+                for id in ids {
+                    SLSConfigureDisplayEnabled(cfg, id, true)
+                }
+                let result = CGCompleteDisplayConfiguration(cfg, .permanently)
+                Self.log.notice("terminate: synchronous physical restore result \(result.rawValue, privacy: .public)")
+            }
+        }
+        disconnected.removeAll { virtualOnlySessionUUIDs.contains($0.uuid) }
+        saveDesired()
+        clearVirtualOnlyState()
     }
 
     /// All display IDs known to the window server, INCLUDING ones disabled via
@@ -238,11 +359,16 @@ final class PhysicalDisplayToggleService: ObservableObject {
     /// earlier change. `fromPreset` (#211): no parked record for the built-in, and the restore of
     /// the other displays is awaited so the preset's own settings land after it.
     @discardableResult
-    func disconnect(_ display: DisplayInfo, returnInput: UInt16? = nil, fromPreset: Bool = false) async -> Result<Void, ToggleError> {
-        await connectionQueue.run { await self.performDisconnect(display, returnInput: returnInput, fromPreset: fromPreset) }
+    func disconnect(_ display: DisplayInfo, returnInput: UInt16? = nil, fromPreset: Bool = false,
+                    deferStateRestore: Bool = false) async -> Result<Void, ToggleError> {
+        await connectionQueue.run {
+            await self.performDisconnect(display, returnInput: returnInput, fromPreset: fromPreset,
+                                         deferStateRestore: deferStateRestore)
+        }
     }
 
-    private func performDisconnect(_ display: DisplayInfo, returnInput: UInt16?, fromPreset: Bool) async -> Result<Void, ToggleError> {
+    private func performDisconnect(_ display: DisplayInfo, returnInput: UInt16?, fromPreset: Bool,
+                                   deferStateRestore: Bool = false) async -> Result<Void, ToggleError> {
         guard isSupported else { return .failure(.unsupportedPlatform) }
         // The ID can be reassigned while the call waited its turn.
         let displayID = onlineDisplayIDs().first { uuid(for: $0) == display.displayUUID } ?? display.displayID
@@ -268,7 +394,8 @@ final class PhysicalDisplayToggleService: ObservableObject {
             height: display.currentDisplayMode?.height ?? display.pixelHeight,
             isBuiltin: display.isBuiltin,
             returnInput: returnInput,
-            companions: companions
+            companions: companions,
+            rotation: CGDisplayRotation(displayID)
         )
 
         Self.log.notice("disconnect requested: \(display.displayUUID, privacy: .public) id \(displayID, privacy: .public)")
@@ -277,9 +404,14 @@ final class PhysicalDisplayToggleService: ObservableObject {
         switch result {
         case .success:
             remember(snapshot)
+            if hasLiveCrispVirtualDisplay() {
+                noteVirtualOnlyDisconnect(uuid: display.displayUUID)
+            }
             PresetService.shared.noteConnectionChange()
             if fromPreset {
-                await restoreStates(otherStates)
+                if !deferStateRestore {
+                    await restoreStates(otherStates)
+                }
             } else {
                 Task { [weak self] in await self?.restoreStates(otherStates) }
             }
@@ -287,6 +419,9 @@ final class PhysicalDisplayToggleService: ObservableObject {
             // Not proof the change failed (see ToggleError.timedOut). Without the record, a
             // disable that lands late has no Reconnect row and no blackout rescue.
             remember(snapshot)
+            if hasLiveCrispVirtualDisplay() {
+                noteVirtualOnlyDisconnect(uuid: display.displayUUID)
+            }
             watchLateDisconnect(snapshot.uuid, displayID: displayID, otherStates: otherStates)
         default:
             break
@@ -351,15 +486,17 @@ final class PhysicalDisplayToggleService: ObservableObject {
         try? await Task.sleep(nanoseconds: 100_000_000)
         for state in moved() {
             let id = state.id
-            if let current = CGDisplayCopyDisplayMode(id),
-               current.ioDisplayModeID != state.mode.ioDisplayModeID {
-                let restored = await ResolutionService.shared.reapply(on: id, where: Self.same(state.mode)) ?? false
-                Self.log.notice("display \(id, privacy: .public) moved to \(current.width, privacy: .public)x\(current.height, privacy: .public) after the disconnect, restoring \(state.mode.width, privacy: .public)x\(state.mode.height, privacy: .public) @\(Int(state.mode.refreshRate), privacy: .public): \(restored ? "ok" : "failed", privacy: .public)")
-            }
+            // Rotation FIRST: a portrait mode (1440x2560) does not exist in a landscape
+            // mode table (2560x1440), so matching mode before rotating fails to find it.
             let rotation = CGDisplayRotation(id)
             if rotation != state.rotation {
-                let err = SLSSetDisplayRotation(id, Int32(state.rotation))
-                Self.log.notice("display \(id, privacy: .public) turned to \(Int(rotation), privacy: .public) degrees after the disconnect, restoring \(Int(state.rotation), privacy: .public): \(err == .success ? "ok" : "failed", privacy: .public)")
+                _ = await ResolutionService.shared.setRotation(
+                    DisplayRotation(degrees: state.rotation), on: id)
+            }
+            if let current = CGDisplayCopyDisplayMode(id),
+               current.ioDisplayModeID != state.mode.ioDisplayModeID || current.width != state.mode.width {
+                let restored = await ResolutionService.shared.reapply(on: id, where: Self.same(state.mode)) ?? false
+                Self.log.notice("display \(id, privacy: .public) moved after topology change, restoring \(state.mode.width, privacy: .public)x\(state.mode.height, privacy: .public) @\(Int(state.mode.refreshRate), privacy: .public): \(restored ? "ok" : "failed", privacy: .public)")
             }
             if let hdr = state.hdr, liveHDR(id) != hdr,
                let display = displayManager?.displays.first(where: { $0.displayID == id }) {
@@ -398,6 +535,13 @@ final class PhysicalDisplayToggleService: ObservableObject {
             if !(await verifyBackOnline(uuid: uuid, timeout: 2.0)) {
                 Self.log.notice("reconnect of \(uuid, privacy: .public) reported success but the display is not back online after 2 s, record dropped")
             }
+            // Capture states of the OTHER screens before putting back the panel's own rotation/mode,
+            // so both the reconnected panel and its neighbours survive arrangement reload (#108).
+            if !presetBatchInProgress {
+                let neighbours = currentStates(excluding: [targetID])
+                await restoreReconnectedDisplayRotation(displayUUID: uuid, savedRotation: record.rotation)
+                await restoreStates(neighbours)
+            }
             disconnected.removeAll { $0.uuid == uuid }
             saveDesired()
             PresetService.shared.noteConnectionChange()
@@ -407,6 +551,22 @@ final class PhysicalDisplayToggleService: ObservableObject {
             watchLateReconnect(uuid)
         }
         return result
+    }
+
+    /// Restores the rotation and mode a physical display had when it was disconnected.
+    /// Rotation goes FIRST (mode dimensions swap with orientation), then mode.
+    private func restoreReconnectedDisplayRotation(displayUUID targetUUID: String, savedRotation: Double?) async {
+        guard let savedRotation, savedRotation > 0 else { return }
+        guard let id = onlineDisplayIDs().first(where: { uuid(for: $0) == targetUUID }) else { return }
+        guard abs(CGDisplayRotation(id) - savedRotation) > 0.5 else { return }
+        let degrees = Int32(savedRotation)
+        _ = await CGHelpers.runWithTimeout(seconds: 10, fallback: CGError.failure) {
+            SLSSetDisplayRotation(id, degrees)
+        }
+        let deadline = Date().addingTimeInterval(2)
+        while abs(CGDisplayRotation(id) - savedRotation) > 0.5, Date() < deadline {
+            try? await Task.sleep(nanoseconds: 100_000_000)
+        }
     }
 
     /// Prefers the flag captured at disconnect time: in the all-black state, SLSGetDisplayList
@@ -658,7 +818,7 @@ final class PhysicalDisplayToggleService: ObservableObject {
     /// drops the record if it can't take, so the list never claims a lit display is
     /// disconnected. See docs/display-notes.md (reconcile).
     func reconcile() {
-        guard !disconnected.isEmpty else { return }
+        guard !presetBatchInProgress, !disconnected.isEmpty else { return }
         let onlineIDs = onlineDisplayIDs()
         let onlineUUIDs = Set(onlineIDs.map { uuid(for: $0) })
         let resurfaced = disconnected.filter { onlineUUIDs.contains($0.uuid) }
@@ -857,6 +1017,13 @@ final class PhysicalDisplayToggleService: ObservableObject {
     /// See docs/display-notes.md (restoreIfNoActiveDisplay).
     func restoreIfNoActiveDisplay() {
         guard isSupported, !disconnected.isEmpty else { return }
+        // An active Crisp virtual display means a remote/session screen IS lit: never undo
+        // the user's or preset's virtual-only layout. If that virtual later dies, active
+        // count becomes 0 and the rescue below brings the physical monitors back.
+        if hasLiveCrispVirtualDisplay() {
+            Self.log.notice("restore stands down: a Crisp virtual display is live and active")
+            return
+        }
         // Every stand-down is logged: a dark-desk capture otherwise can't tell "never asked"
         // from "asked and refused" (issue #92).
         let active = phantomAwareActiveDisplayCount()

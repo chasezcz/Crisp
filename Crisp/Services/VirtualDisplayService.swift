@@ -19,13 +19,16 @@ final class VirtualDisplayService: ObservableObject, @unchecked Sendable {
     struct VirtualDisplayConfig: Codable, Identifiable, Equatable {
         let id: UUID
         var name: String
+        /// Logical ("looks like") point width.
         var width: Int
+        /// Logical ("looks like") point height.
         var height: Int
         var refreshRate: Double
         var hiDPI: Bool
         var autoCreate: Bool
-        /// Starts at the 2x mode instead of the native 1x. Optional so older configs decode as off: `hiDPI`
-        /// was always saved on and only offers 2x modes.
+        /// Legacy pre-logical-width flag: `hiDPI` used to mean "offer 2x modes" and
+        /// `startsHiDPI` meant "start at 2x" while `width/height` were backing pixels.
+        /// Kept optional for decoding and one-time migration; new writes mirror `hiDPI`.
         var startsHiDPI: Bool?
 
         var productID: UInt32 {
@@ -42,6 +45,9 @@ final class VirtualDisplayService: ObservableObject, @unchecked Sendable {
             CrispVirtualDisplayIdentity.uuid(productID: productID, serialNumber: serialNumber)
         }
 
+        /// Whether the configured start mode is 2x HiDPI (`hiDPI` is the source of truth).
+        var effectiveHiDPI: Bool { hiDPI }
+
         init(id: UUID = UUID(), name: String, width: Int, height: Int,
              refreshRate: Double = 60.0, hiDPI: Bool = true, autoCreate: Bool = true) {
             self.id = id
@@ -51,6 +57,23 @@ final class VirtualDisplayService: ObservableObject, @unchecked Sendable {
             self.refreshRate = refreshRate
             self.hiDPI = hiDPI
             self.autoCreate = autoCreate
+            self.startsHiDPI = hiDPI
+        }
+
+        enum CodingKeys: String, CodingKey {
+            case id, name, width, height, refreshRate, hiDPI, autoCreate, startsHiDPI
+        }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            id = try c.decode(UUID.self, forKey: .id)
+            name = try c.decode(String.self, forKey: .name)
+            width = try c.decode(Int.self, forKey: .width)
+            height = try c.decode(Int.self, forKey: .height)
+            refreshRate = try c.decode(Double.self, forKey: .refreshRate)
+            hiDPI = try c.decodeIfPresent(Bool.self, forKey: .hiDPI) ?? true
+            autoCreate = try c.decodeIfPresent(Bool.self, forKey: .autoCreate) ?? true
+            startsHiDPI = try c.decodeIfPresent(Bool.self, forKey: .startsHiDPI)
         }
     }
 
@@ -58,7 +81,7 @@ final class VirtualDisplayService: ObservableObject, @unchecked Sendable {
 
     static func summary(_ config: VirtualDisplayConfig) -> String {
         "\(config.width) × \(config.height) · \(RefreshRateFormat.label(config.refreshRate))"
-            + (config.startsHiDPI == true ? " · HiDPI" : "")
+            + (config.effectiveHiDPI ? " · HiDPI" : "")
     }
 
     // MARK: - State
@@ -70,6 +93,9 @@ final class VirtualDisplayService: ObservableObject, @unchecked Sendable {
     private var activeDisplayObjects: [UUID: CGVirtualDisplay] = [:]
 
     private let configsKey = "crisp.VirtualDisplayConfigs"
+    private let logicalWidthsMigratedKey = "crisp.VirtualDisplayLogicalWidthMigrated"
+    private let maxPixelWideFallback: UInt32 = 8192
+    private let maxPixelHighFallback: UInt32 = 8192
 
     /// Vendor ID stamped on every Crisp virtual display: a race-free signature, live the instant the
     /// display is online.
@@ -110,15 +136,29 @@ final class VirtualDisplayService: ObservableObject, @unchecked Sendable {
         return configs.first(where: { $0.productID == product && $0.serialNumber == serial })?.refreshRate
     }
 
+    /// Re-asserts the configured refresh rate while preserving the CURRENT logical size
+    /// and HiDPI state. Never reverts a preset-chosen size back to the config's default size.
     func applyConfiguredRefreshRate(for displayID: CGDirectDisplayID) async {
         guard let rate = configuredRefreshRate(for: displayID),
               let current = CGDisplayCopyDisplayMode(displayID) else { return }
-        var config = VirtualDisplayConfig(
-            name: "", width: current.pixelWidth, height: current.pixelHeight,
-            refreshRate: rate, autoCreate: false
+        if abs(current.refreshRate - rate) < 0.5 { return }
+        _ = await applyLogicalMode(
+            on: displayID, logicalWidth: current.width, logicalHeight: current.height,
+            isHiDPI: current.pixelWidth > current.width, refreshRate: rate
         )
-        config.startsHiDPI = current.pixelWidth > current.width
-        await applyConfiguredResolution(displayID, config: config)
+    }
+
+    /// Applies a preset's explicit logical resolution + HiDPI to a Crisp virtual display.
+    /// A HiDPI request never silently falls back to 1x.
+    @discardableResult
+    func applyPresetMode(displayID: CGDirectDisplayID, width: Int, height: Int,
+                         isHiDPI: Bool, refreshRate: Double?) async -> Bool {
+        let configRate = configuredRefreshRate(for: displayID)
+        let preferredRate = refreshRate ?? configRate
+        return await applyLogicalMode(
+            on: displayID, logicalWidth: width, logicalHeight: height,
+            isHiDPI: isHiDPI, refreshRate: preferredRate
+        )
     }
 
     // MARK: - Create / Destroy
@@ -128,9 +168,41 @@ final class VirtualDisplayService: ObservableObject, @unchecked Sendable {
     /// (VirtualDisplayService.create).
     @discardableResult
     func create(config: VirtualDisplayConfig) async -> Bool {
-        // A stored size comes from defaults; a negative or huge one trapped here at every launch.
-        guard let pixelsWide = UInt32(exactly: config.width), let pixelsHigh = UInt32(exactly: config.height),
-              pixelsWide > 0, pixelsHigh > 0 else { return false }
+        await create(config: config, startMode: nil)
+    }
+
+    @discardableResult
+    private func create(
+        config: VirtualDisplayConfig,
+        startMode: (width: Int, height: Int, isHiDPI: Bool, refreshRate: Double?)?
+    ) async -> Bool {
+        let normalized = normalizedConfig(config)
+        let targetLogicalW = startMode?.width ?? normalized.width
+        let targetLogicalH = startMode?.height ?? normalized.height
+        let targetHiDPI = startMode?.isHiDPI ?? normalized.effectiveHiDPI
+        let targetRate = startMode?.refreshRate ?? normalized.refreshRate
+        let extras: [VirtualDisplayModes.LogicalSize] = (targetLogicalW != normalized.width
+            || targetLogicalH != normalized.height || targetHiDPI != normalized.effectiveHiDPI)
+            ? [.init(width: targetLogicalW, height: targetLogicalH)] : []
+
+        let hiDPI = targetHiDPI
+        let maxBacking = VirtualDisplayModes.maxBackingSize(
+            configWidth: normalized.width, configHeight: normalized.height,
+            hiDPI: normalized.effectiveHiDPI, extraLogicalSizes: extras)
+        let pixelSizes = VirtualDisplayModes.pixelSizesToDeclare(
+            configWidth: normalized.width, configHeight: normalized.height, hiDPI: normalized.effectiveHiDPI)
+        var allPixelSizes = Set(pixelSizes)
+        for extra in extras {
+            if targetHiDPI {
+                allPixelSizes.insert(.init(width: extra.width * 2, height: extra.height * 2))
+            }
+            allPixelSizes.insert(.init(width: extra.width, height: extra.height))
+        }
+        let sortedPixels = allPixelSizes.sorted { $0.width != $1.width ? $0.width < $1.width : $0.height < $1.height }
+        guard let pixelsWide = UInt32(exactly: maxBacking.width), let pixelsHigh = UInt32(exactly: maxBacking.height),
+              pixelsWide > 0, pixelsHigh > 0, !sortedPixels.isEmpty,
+              sortedPixels.count * 2 <= 220 else { return false }
+
         // Registration pops macOS's own "what to show" picker, which steals key focus and
         // would trip the panel's auto-dismiss; harmless at launch since the panel isn't open then.
         PanelOpenGuard.suppressAutoDismiss = true
@@ -141,25 +213,18 @@ final class VirtualDisplayService: ObservableObject, @unchecked Sendable {
             }
         }
 
-        let w = config.width
-        let h = config.height
-        let hiDPI = config.hiDPI
-
         let descriptor = CGVirtualDisplayDescriptor()
         let ppi: Double = 110.0
         descriptor.sizeInMillimeters = CGSize(
-            width: Double(w) / ppi * 25.4,
-            height: Double(h) / ppi * 25.4
+            width: Double(maxBacking.width) / ppi * 25.4,
+            height: Double(maxBacking.height) / ppi * 25.4
         )
         descriptor.maxPixelsWide = pixelsWide
         descriptor.maxPixelsHigh = pixelsHigh
-        descriptor.name = config.name.isEmpty ? String(localized: "Crisp Virtual") : config.name
+        descriptor.name = normalized.name.isEmpty ? String(localized: "Crisp Virtual") : normalized.name
         descriptor.vendorID = Self.crispVirtualVendorID  // must be non-zero or init returns nil
-        // Unique per config and stable across recreations: macOS keys per-display settings (including "what
-        // to show") on this identity.
-        descriptor.productID = config.productID
-        descriptor.serialNum = config.serialNumber
-        // DO NOT set queue or color primaries: not needed, and may interfere with creation.
+        descriptor.productID = normalized.productID
+        descriptor.serialNum = normalized.serialNumber
 
         guard let virtualDisplay = CGVirtualDisplay(descriptor: descriptor) else {
             return false
@@ -168,23 +233,17 @@ final class VirtualDisplayService: ObservableObject, @unchecked Sendable {
         let settings = CGVirtualDisplaySettings()
         settings.hiDPI = hiDPI
 
-        var modes: [CGVirtualDisplayMode] = []
-        let refreshRates = [config.refreshRate] + Self.refreshRateOptions.filter { $0 != config.refreshRate }
-        for rate in refreshRates {
-            modes.append(CGVirtualDisplayMode(width: UInt(w), height: UInt(h), refreshRate: rate))
+        // Keep object count well below WindowServer's ~400-object ceiling: ladder modes declare the
+        // configured refresh rate, plus 60 Hz when different (never >2 rates for a dense ladder).
+        var ladderRates: [Double] = [targetRate]
+        for candidate in [normalized.refreshRate, 60.0] where !ladderRates.contains(where: { abs($0 - candidate) < 0.1 }) {
+            ladderRates.append(candidate)
         }
-        if hiDPI {
-            let hw = w / 2, hh = h / 2
-            if hw >= 1, hh >= 1 {
-                for rate in refreshRates {
-                    modes.append(CGVirtualDisplayMode(width: UInt(hw), height: UInt(hh), refreshRate: rate))
-                }
-            }
-            let qw = w / 4, qh = h / 4
-            if qw >= 1, qh >= 1 {
-                for rate in refreshRates {
-                    modes.append(CGVirtualDisplayMode(width: UInt(qw), height: UInt(qh), refreshRate: rate))
-                }
+        ladderRates = Array(ladderRates.prefix(2))
+        var modes: [CGVirtualDisplayMode] = []
+        for p in sortedPixels {
+            for rate in ladderRates {
+                modes.append(CGVirtualDisplayMode(width: UInt(p.width), height: UInt(p.height), refreshRate: rate))
             }
         }
         settings.modes = modes
@@ -200,40 +259,94 @@ final class VirtualDisplayService: ObservableObject, @unchecked Sendable {
         activeDisplayObjects[config.id] = virtualDisplay
         activeConfigIDs.insert(config.id)
 
-        await applyConfiguredResolution(virtualDisplay.displayID, config: config)
+        let displayID = virtualDisplay.displayID
+        // A Crisp virtual display must be its own extended screen, never a hardware mirror of a
+        // physical monitor (mirroring would both steal the physical layout and redirect mode sets).
+        _ = await ensureExtended(displayID: displayID)
+        return await applyLogicalMode(
+            on: displayID, logicalWidth: targetLogicalW, logicalHeight: targetLogicalH,
+            isHiDPI: targetHiDPI, refreshRate: targetRate, persist: true
+        )
+    }
+
+    /// Ensures a virtual display is active and running at the requested logical size.
+    /// If the size is outside the currently declared ladder, recreates the display with a
+    /// temporary extended ladder (same config UUID, so preset matching stays stable).
+    @discardableResult
+    func ensureLogicalMode(configID: UUID, width: Int, height: Int, isHiDPI: Bool,
+                           refreshRate: Double?) async -> Bool {
+        guard let config = configs.first(where: { $0.id == configID }) else { return false }
+        if isActive(configID), let displayID = activeDisplayObjects[configID]?.displayID {
+            if await applyLogicalMode(on: displayID, logicalWidth: width, logicalHeight: height,
+                                      isHiDPI: isHiDPI, refreshRate: refreshRate, persist: false) {
+                _ = await ensureExtended(displayID: displayID)
+                return true
+            }
+            // Size not in ladder: recreate once with it included, then apply.
+            destroy(configID: configID)
+            guard await create(config: config, startMode: (width, height, isHiDPI, refreshRate)) else { return false }
+            return true
+        }
+        return await create(config: config, startMode: (width, height, isHiDPI, refreshRate))
+    }
+
+    /// Unmirrors a Crisp virtual display from anything it might be mirroring so it lives in
+    /// its own desktop space. Safe to call repeatedly.
+    @discardableResult
+    func ensureExtended(displayID: CGDirectDisplayID) async -> Bool {
+        if CGDisplayMirrorsDisplay(displayID) != kCGNullDirectDisplay {
+            return await MirrorService.shared.disableMirror(displayID: displayID)
+        }
         return true
     }
 
-    /// Sets the configured start mode (macOS gives a high-resolution virtual display a scaled default).
-    /// Returns once the mode holds 0.3 s: on Intel WindowServer replaced a mode that had held once during
-    /// registration (#284).
-    private func applyConfiguredResolution(_ displayID: CGDirectDisplayID, config: VirtualDisplayConfig) async {
+    /// Applies an explicit logical point size + HiDPI on a Crisp virtual display, falling back
+    /// to a rate in the mode table if the exact refresh rate isn't offered at that size.
+    /// When `persist` is true (startup config apply), verifies the mode holds for 0.3 s so a
+    /// registration-time WindowServer reset cannot replace it (#284).
+    @discardableResult
+    func applyLogicalMode(on displayID: CGDirectDisplayID, logicalWidth: Int, logicalHeight: Int,
+                          isHiDPI: Bool, refreshRate: Double?, persist: Bool = true) async -> Bool {
         let options = [kCGDisplayShowDuplicateLowResolutionModes as String: true] as CFDictionary
-        let scale = config.startsHiDPI == true ? 2 : 1
-        let width = config.width / scale
-        let height = config.height / scale
+        let wantedPixelsW = isHiDPI ? logicalWidth * 2 : logicalWidth
+        let wantedPixelsH = isHiDPI ? logicalHeight * 2 : logicalHeight
+
+        func findMode() -> CGDisplayMode? {
+            guard let modes = CGDisplayCopyAllDisplayModes(displayID, options) as? [CGDisplayMode] else { return nil }
+            let matches = modes.filter {
+                $0.width == logicalWidth && $0.height == logicalHeight
+                    && $0.pixelWidth == wantedPixelsW && $0.pixelHeight == wantedPixelsH
+            }
+            if let rate = refreshRate, let exact = matches.first(where: { abs($0.refreshRate - rate) < 0.5 }) {
+                return exact
+            }
+            if let rate = refreshRate, let close = matches.first(where: { abs($0.refreshRate - rate) < 1.0 }) {
+                return close
+            }
+            return matches.max { $0.refreshRate < $1.refreshRate }
+        }
+
+        let holdCheck = persist
         for _ in 0..<10 {
-            if let cur = CGDisplayCopyDisplayMode(displayID),
-               cur.width == width, cur.height == height,
-               cur.pixelWidth == config.width, cur.pixelHeight == config.height,
-               abs(cur.refreshRate - config.refreshRate) < 0.5 {
-                guard await ReconfigEvents.shared.next(for: displayID, matching: .setModeFlag, timeout: 0.3) else {
-                    return
-                }
+            guard let target = findMode() else {
+                await ReconfigEvents.shared.next(for: displayID, matching: .setModeFlag, timeout: 0.3)
                 continue
             }
-            guard let modes = CGDisplayCopyAllDisplayModes(displayID, options) as? [CGDisplayMode],
-                  let target = modes.first(where: {
-                      $0.pixelWidth == config.width && $0.pixelHeight == config.height
-                          && $0.width == width && $0.height == height
-                          && abs($0.refreshRate - config.refreshRate) < 0.5
-                  })
-            else {
-                await ReconfigEvents.shared.next(for: displayID, matching: .setModeFlag, timeout: 0.3)
+            if let cur = CGDisplayCopyDisplayMode(displayID),
+               cur.width == target.width, cur.height == target.height,
+               cur.pixelWidth == target.pixelWidth,
+               abs(cur.refreshRate - target.refreshRate) < 0.5 {
+                if !holdCheck { return true }
+                guard await ReconfigEvents.shared.next(for: displayID, matching: .setModeFlag, timeout: 0.3) else {
+                    return true
+                }
                 continue
             }
             _ = await ResolutionService.applyModeSync(target, on: displayID)
         }
+        guard let cur = CGDisplayCopyDisplayMode(displayID) else { return false }
+        return cur.width == logicalWidth && cur.height == logicalHeight
+            && (cur.pixelWidth > cur.width) == isHiDPI
     }
 
     func destroyAll() {
@@ -304,25 +417,35 @@ final class VirtualDisplayService: ObservableObject, @unchecked Sendable {
     func updateConfig(_ updated: VirtualDisplayConfig) async -> Bool {
         guard let idx = configs.firstIndex(where: { $0.id == updated.id }) else { return false }
         let old = configs[idx]
-        configs[idx] = updated
+        var next = normalizedConfig(updated)
+        next.startsHiDPI = next.hiDPI
+        configs[idx] = next
         saveConfigs()
 
-        let modeChanged = old.width != updated.width
-            || old.height != updated.height
-            || old.hiDPI != updated.hiDPI
-            || old.refreshRate != updated.refreshRate
+        let modeChanged = old.width != next.width
+            || old.height != next.height
+            || old.hiDPI != next.hiDPI
+            || old.refreshRate != next.refreshRate
         if modeChanged && isActive(updated.id) {
-            // Identity is stable, so wait for the old display to leave the online list, or the recreate
-            // races WindowServer's async teardown.
+            if let displayID = activeDisplayObjects[updated.id]?.displayID,
+               await applyLogicalMode(on: displayID, logicalWidth: next.width, logicalHeight: next.height,
+                                      isHiDPI: next.hiDPI, refreshRate: next.refreshRate, persist: false) {
+                return true
+            }
             let oldDisplayID = activeDisplayObjects[updated.id]?.displayID
             destroy(configID: updated.id)
             if let oldDisplayID { await waitForDisplayOffline(oldDisplayID) }
-            return await create(config: updated)
-        }
-        if old.startsHiDPI != updated.startsHiDPI, let displayID = activeDisplayObjects[updated.id]?.displayID {
-            await applyConfiguredResolution(displayID, config: updated)
+            return await create(config: next)
         }
         return true
+    }
+
+    private func normalizedConfig(_ config: VirtualDisplayConfig) -> VirtualDisplayConfig {
+        var c = config
+        // Keep stored fields coherent; `width`/`height` are logical points in all new code.
+        c.hiDPI = config.effectiveHiDPI
+        c.startsHiDPI = c.hiDPI
+        return c
     }
 
     private func isDisplayOnline(_ displayID: CGDirectDisplayID) -> Bool {
@@ -342,7 +465,18 @@ final class VirtualDisplayService: ObservableObject, @unchecked Sendable {
         guard let data = UserDefaults.standard.data(forKey: configsKey),
               let decoded = try? JSONDecoder().decode([VirtualDisplayConfig].self, from: data)
         else { return }
-        configs = decoded
+        if UserDefaults.standard.bool(forKey: logicalWidthsMigratedKey) {
+            configs = decoded.map(normalizedConfig)
+        } else {
+            // One-time migration from backing-pixel dimensions to logical dimensions:
+            // previously `startsHiDPI == true` started at `width/2 × height/2` HiDPI, which
+            // shrank `1920x1200` configs down to an unreadable `960x600` desktop. Treating
+            // `width`/`height` directly as the logical target keeps the intended 1920x1200
+            // Retina desktop and never changes `width/height` numbers unexpectedly.
+            configs = decoded.map(normalizedConfig)
+            UserDefaults.standard.set(true, forKey: logicalWidthsMigratedKey)
+            saveConfigs()
+        }
 
         // Delay lets WindowServer stabilise before re-creating autoCreate virtual displays.
         let autoCreateConfigs = configs.filter { $0.autoCreate }

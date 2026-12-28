@@ -7,6 +7,12 @@ import Sparkle
 final class UpdateService: NSObject, ObservableObject {
     static let shared = UpdateService()
 
+    /// Local fork build: upstream Sparkle appcast points to `didriksg/Crisp`, which would
+    /// overwrite a custom build with upstream releases. Automatic updates are disabled in
+    /// the local build's Info.plist; the Update row instead opens our fork's Releases page.
+    static let releasesURL = URL(string: "https://github.com/chasezcz/Crisp/releases")!
+    static let updatesUpstreamDisabled = true
+
     let currentVersion: String = {
         Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.0"
     }()
@@ -14,23 +20,25 @@ final class UpdateService: NSObject, ObservableObject {
     @Published var hasUpdate: Bool = false
     @Published var latestVersion: String? = nil
 
-    // lazy so `self` can be the user-driver delegate; touched in init so the updater
-    // starts at launch, not on first access.
-    private lazy var updaterController = SPUStandardUpdaterController(
-        startingUpdater: true, updaterDelegate: nil, userDriverDelegate: self)
+    private lazy var updaterController: SPUStandardUpdaterController? = {
+        guard !Self.updatesUpstreamDisabled else { return nil }
+        return SPUStandardUpdaterController(
+            startingUpdater: true, updaterDelegate: nil, userDriverDelegate: self)
+    }()
 
     private override init() {
         super.init()
+        if Self.updatesUpstreamDisabled {
+            UserDefaults.standard.set(false, forKey: "SUAutomaticallyUpdate")
+            UserDefaults.standard.set(false, forKey: "SUEnableAutomaticChecks")
+        }
         _ = updaterController
     }
 
     // MARK: - Install
 
-    /// The panel is a non-activating NSPanel, so without an explicit activate macOS 14's cooperative
-    /// activation leaves Sparkle's window behind the frontmost app.
     func installUpdate() {
-        NSApp.activate()
-        updaterController.checkForUpdates(nil)
+        NSWorkspace.shared.open(Self.releasesURL)
     }
 }
 

@@ -179,8 +179,19 @@ final class ResolutionService: @unchecked Sendable {
         let err = await CGHelpers.runWithTimeout(seconds: 10, fallback: CGError.failure) {
             SLSSetDisplayRotation(displayID, degrees)
         }
-        Self.log.notice("display \(displayID, privacy: .public) rotation set to \(degrees, privacy: .public) degrees: \(err == .success ? "ok" : "failed \(err.rawValue)", privacy: .public)")
-        return err == .success
+        guard err == .success else {
+            Self.log.notice("display \(displayID, privacy: .public) rotation set to \(degrees, privacy: .public) degrees: failed \(err.rawValue, privacy: .public)")
+            return false
+        }
+        // SLSSetDisplayRotation returns before WindowServer finishes turning the framebuffer; mode
+        // selection right after must not read the old orientation's mode table.
+        let deadline = Date().addingTimeInterval(3)
+        while abs(CGDisplayRotation(displayID) - Double(degrees)) >= 0.5, Date() < deadline {
+            try? await Task.sleep(nanoseconds: 100_000_000)
+        }
+        let current = CGDisplayRotation(displayID)
+        Self.log.notice("display \(displayID, privacy: .public) rotation set to \(degrees, privacy: .public) degrees: current \(current, privacy: .public)")
+        return abs(current - Double(degrees)) < 0.5
     }
 
     // MARK: - Mirror resolution

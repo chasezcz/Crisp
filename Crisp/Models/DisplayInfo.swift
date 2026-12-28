@@ -66,6 +66,13 @@ class DisplayInfo: ObservableObject, Identifiable {
         Int(CGDisplayRotation(displayID).rounded()) % 180 != 0
     }
 
+    /// Current rotation in degrees normalized to 0/90/180/270 (0 on Crisp virtual displays,
+    /// which are never rotated by Crisp).
+    var rotationDegrees: Int? {
+        if VirtualDisplayService.shared.isVirtualDisplay(displayID) { return nil }
+        return PresetLayoutPlan.normalizedRotation(Int(CGDisplayRotation(displayID).rounded()))
+    }
+
     /// nativeResolution in the panel's unrotated scanout space: the scale-resolutions override plist
     /// describes the hardware, so plist writes use these dims; mode-list comparisons stay rotated.
     var panelNativeResolution: (width: Int, height: Int) {

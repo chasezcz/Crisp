@@ -112,7 +112,10 @@ struct AdvancedVirtualDisplaysTab: View {
 
     static let sizes: [(label: String, width: Int, height: Int)] = [
         ("1920×1080 (FHD)", 1920, 1080),
+        ("1920×1200 (16:10)", 1920, 1200),
+        ("1440×900 (16:10)", 1440, 900),
         ("2560×1440 (QHD)", 2560, 1440),
+        ("2560×1600 (16:10)", 2560, 1600),
         ("3840×2160 (4K)", 3840, 2160),
         ("5120×2880 (5K)", 5120, 2880),
         ("2732×2048 (iPad Pro 12.9″)", 2732, 2048),
@@ -227,7 +230,10 @@ private struct VirtualDisplayEditor: View {
         self.config = config
         self.onError = onError
         self.onCreate = onCreate
-        _draft = State(initialValue: config)
+        var initialDraft = config
+        initialDraft.hiDPI = config.effectiveHiDPI
+        initialDraft.startsHiDPI = config.effectiveHiDPI
+        _draft = State(initialValue: initialDraft)
         _name = State(initialValue: config.name)
         let isPreset = AdvancedVirtualDisplaysTab.sizes.contains { $0.width == config.width && $0.height == config.height }
         _custom = State(initialValue: !isPreset)
@@ -266,7 +272,10 @@ private struct VirtualDisplayEditor: View {
             // copy back over it. The editor's own saves already match.
             .onChange(of: config) { _, saved in
                 guard saved != draft else { return }
-                draft = saved
+                var normalized = saved
+                normalized.hiDPI = saved.effectiveHiDPI
+                normalized.startsHiDPI = saved.effectiveHiDPI
+                draft = normalized
                 name = saved.name
                 custom = !AdvancedVirtualDisplaysTab.sizes.contains { $0.width == saved.width && $0.height == saved.height }
                 customWidth = String(saved.width)
@@ -280,7 +289,7 @@ private struct VirtualDisplayEditor: View {
             Section {
                 TextField("Name", text: $name)
                     .onSubmit { commitName() }
-                Picker("Resolution", selection: Binding(
+                Picker("Logical Resolution (Looks Like)", selection: Binding(
                     get: { custom ? -1 : sizeIndex },
                     set: { index in
                         if index < 0 {
@@ -315,12 +324,14 @@ private struct VirtualDisplayEditor: View {
                 )) {
                     ForEach(rateOptions, id: \.self) { Text(verbatim: RefreshRateFormat.label($0)).tag($0) }
                 }
-                // The 2x mode needs an even width and height.
-                Toggle("Start in HiDPI", isOn: Binding(
-                    get: { draft.startsHiDPI == true },
-                    set: { on in save { $0.startsHiDPI = on } }
+                Toggle("HiDPI", isOn: Binding(
+                    get: { draft.hiDPI },
+                    set: { on in save { $0.hiDPI = on; $0.startsHiDPI = on } }
                 ))
                 .disabled(!draft.width.isMultiple(of: 2) || !draft.height.isMultiple(of: 2))
+                Text(hiDPIDetailText)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
                 Toggle("Create at launch", isOn: Binding(
                     get: { draft.autoCreate },
                     set: { on in save { $0.autoCreate = on } }
@@ -333,6 +344,12 @@ private struct VirtualDisplayEditor: View {
 
     private var sizeIndex: Int {
         AdvancedVirtualDisplaysTab.sizes.firstIndex { $0.width == draft.width && $0.height == draft.height } ?? -1
+    }
+
+    private var hiDPIDetailText: String {
+        draft.hiDPI
+            ? String(localized: "HiDPI renders at double pixel density for sharp text, with finer scaling steps on the resolution slider.")
+            : String(localized: "Non-HiDPI renders at native 1x pixel density.")
     }
 
     private var rateOptions: [Double] {

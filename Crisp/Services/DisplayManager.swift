@@ -249,7 +249,9 @@ class DisplayManager: ObservableObject {
         }
 
         PhysicalDisplayToggleService.shared.reconcile()
-        PhysicalDisplayToggleService.shared.reapplyParkedIfDocked()
+        if !PhysicalDisplayToggleService.shared.presetBatchInProgress {
+            PhysicalDisplayToggleService.shared.reapplyParkedIfDocked()
+        }
         Task { await PhysicalDisplayToggleService.shared.recoverStrandedSoftReconnect() }
         MirroredModeService.shared.recoverStrandedMirrors()
         // A physical unplug bypasses disconnect()'s last-screen guard. See docs/display-notes.md

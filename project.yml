@@ -85,6 +85,8 @@ targets:
       - path: Crisp/Models/BuiltinDisplayToggle.swift
       - path: Crisp/Models/CombinedBrightnessMath.swift
       - path: Crisp/Models/DisplayPreset.swift
+      - path: Crisp/Models/PresetLayoutPlan.swift
+      - path: Crisp/Models/VirtualDisplayModes.swift
       - path: Crisp/Models/CrispVirtualDisplayIdentity.swift
       - path: Crisp/Models/GammaAdjustment.swift
       - path: Crisp/Models/CrispControlModel.swift

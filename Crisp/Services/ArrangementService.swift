@@ -15,6 +15,20 @@ class ArrangementService {
         return await applyOrigins([(displayID, x, y)])
     }
 
+    /// Applies a preset's whole layout in ONE transaction, normalized so the chosen main
+    /// display sits at (0,0). Unlike per-display `setPosition` calls this never exposes an
+    /// intermediate overlapping frame to WindowServer (which re-normalizes mid-flight).
+    @discardableResult
+    func applyLayout(origins: [(id: CGDirectDisplayID, x: Int, y: Int)],
+                     mainID: CGDirectDisplayID?) async -> Bool {
+        guard !origins.isEmpty else { return true }
+        var normalized = origins
+        if let mainID, let anchor = origins.first(where: { $0.id == mainID }) {
+            normalized = origins.map { ($0.id, $0.x - anchor.x, $0.y - anchor.y) }
+        }
+        return await applyOrigins(normalized)
+    }
+
     /// Moves `displayID` to (x, y) for a drag, keeping the main display pinned at (0, 0): macOS
     /// renormalizes any config that leaves it off origin, so this sets every origin in one transaction and
     /// subtracts the main's proposed origin, as the native Arrange Displays sheet does.

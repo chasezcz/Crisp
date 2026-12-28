@@ -74,6 +74,7 @@ struct SavePresetForm: View {
     @State private var includeConnection: Bool = false
     @State private var includeColor: Bool = false
     @State private var includeNightShift: Bool = false
+    @State private var headlessOnly: Bool = false
     /// Edit mode only: when on, Save re-captures current values.
     @State private var recaptureValues: Bool = false
     /// Global shortcut (#61), held until Save like name and icon; also works in the New Preset form.
@@ -101,6 +102,7 @@ struct SavePresetForm: View {
         _includeHDR = State(initialValue: editing?.includesHDR ?? false)
         _includeColor = State(initialValue: editing?.includesColor ?? false)
         _includeNightShift = State(initialValue: editing?.includes(.nightShift) ?? false)
+        _headlessOnly = State(initialValue: editing?.isHeadlessOnly ?? false)
         _includeConnection = State(initialValue: editing?.includesConnection
                                    ?? (!PhysicalDisplayToggleService.shared.disconnected.isEmpty
                                        || VirtualDisplayService.shared.configs.contains {
@@ -138,6 +140,10 @@ struct SavePresetForm: View {
         }
         guard !names.isEmpty else { return String(localized: "All displays on") }
         return String(localized: "\(names.formatted(.list(type: .and))) off")
+    }
+
+    private var headlessDetail: String? {
+        headlessOnly ? String(localized: "Only keeps virtual displays on; restores physical screens on quit or Ctrl-Opt-Cmd shortcuts") : nil
     }
 
     private var selectedSwatch: Color {
@@ -266,6 +272,12 @@ struct SavePresetForm: View {
                 }
                 CaptureToggleRow(icon: "power", color: .green,
                                  label: "Connection", detail: connectionDetail, isOn: $includeConnection)
+                CaptureToggleRow(icon: "laptopcomputer", color: .teal,
+                                 label: "Laptop Mode (All Physical Displays Off)", detail: headlessDetail,
+                                 isOn: Binding(get: { headlessOnly }, set: { on in
+                                     headlessOnly = on
+                                     if on { includeConnection = true }
+                                 }))
                 CaptureToggleRow(icon: "slider.horizontal.3", color: .teal,
                                  label: "Image Adjustment", isOn: $includeImageAdjustment)
                 CaptureToggleRow(icon: "paintpalette.fill", color: .pink,
@@ -358,9 +370,10 @@ struct SavePresetForm: View {
                                (.arrangement, includeArrangement),
                                (.imageAdjustment, includeImageAdjustment),
                                (.hdr, includeHDR),
-                               (.connection, includeConnection),
+                               (.connection, includeConnection || headlessOnly),
                                (.color, includeColor),
-                               (.nightShift, includeNightShift)].filter(\.1).map(\.0))
+                               (.nightShift, includeNightShift)].filter(\.1).map(\.0)),
+                headlessOnly: headlessOnly
             )
             if recaptureValues {
                 PresetService.shared.updatePreset(id: editing.id)
@@ -376,7 +389,8 @@ struct SavePresetForm: View {
                 includeHDR: includeHDR,
                 includeConnection: includeConnection,
                 includeColor: includeColor,
-                includeNightShift: includeNightShift
+                includeNightShift: includeNightShift,
+                headlessOnly: headlessOnly
             )
             preset.colorName = selectedColor
             PresetService.shared.addPreset(preset)

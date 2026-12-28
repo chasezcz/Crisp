@@ -36,6 +36,7 @@ final class PresetService: ObservableObject, @unchecked Sendable {
     }
 
     private let filename = "presets.json"
+    private var lastLoadedFileModification: Date?
 
     private init() {
         loadPresets()
@@ -45,6 +46,7 @@ final class PresetService: ObservableObject, @unchecked Sendable {
 
     func loadPresets() {
         guard let data = SettingsService.shared.data(filename: filename) else { return }
+        lastLoadedFileModification = modificationDate()
         let decoded = DisplayPreset.decodeList(data)
         presets = decoded?.presets ?? []
         // The next save rewrites the file: keep a copy of what this build could not read.
@@ -56,7 +58,62 @@ final class PresetService: ObservableObject, @unchecked Sendable {
 
     func savePresets() {
         SettingsService.shared.save(presets, filename: filename)
+        lastLoadedFileModification = modificationDate()
         // Shortcuts live on presets, so any preset change may add/remove/steal one.
+        HotkeyService.shared.syncRegistrations()
+    }
+
+    private func normalizeHeadlessEntries(at index: Int) {
+        let virtual = VirtualDisplayService.shared
+        let displays = DisplayManagerAccessor.shared.displays
+        var normalized: [DisplayPresetEntry] = []
+        var seen = Set<String>()
+        for e in presets[index].displays {
+            if seen.contains(e.stableDisplayUUID) { continue }
+            seen.insert(e.stableDisplayUUID)
+            if CrispVirtualDisplayIdentity.isCrispVirtualUUID(e.displayUUID) {
+                var v = e
+                let activeConfig = virtual.configs.first { cfg in
+                    virtual.isActive(cfg.id) && e.matchesDisplay(uuid: cfg.displayUUID)
+                }
+                if let cfg = activeConfig, v.connected != false {
+                    v.connected = true
+                    if v.width == nil, let id = virtual.displayID(of: cfg.id),
+                       let mode = CGDisplayCopyDisplayMode(id) {
+                        v.width = mode.width; v.height = mode.height
+                        v.isHiDPI = mode.pixelWidth > mode.width; v.refreshRate = mode.refreshRate
+                    }
+                    if v.arrangementX == nil, let id = virtual.displayID(of: cfg.id) {
+                        let origin = CGDisplayBounds(id).origin
+                        v.arrangementX = origin.x; v.arrangementY = origin.y
+                    }
+                } else if v.connected == nil {
+                    v.connected = false
+                }
+                normalized.append(v)
+            } else {
+                normalized.append(DisplayPresetEntry(displayUUID: e.displayUUID, connected: false))
+            }
+        }
+        // Add any virtual configs not yet in the list (off by default).
+        for config in virtual.configs where !seen.contains(config.displayUUID) {
+            let isOn = virtual.isActive(config.id) || displays.contains { $0.isOnline && $0.presetUUID == config.displayUUID }
+            normalized.append(DisplayPresetEntry(displayUUID: config.displayUUID, connected: isOn))
+        }
+        presets[index].displays = normalized
+        presets[index].headlessOnly = true
+    }
+
+    private func modificationDate() -> Date? {
+        let url = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
+            .appendingPathComponent("Crisp/presets.json")
+        return (try? FileManager.default.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date
+    }
+
+    /// Pick up external edits to presets.json (e.g. scripted scene configuration) on next apply.
+    func loadPresetsIfCurrent() {
+        guard let mtime = modificationDate(), mtime != lastLoadedFileModification else { return }
+        loadPresets()
         HotkeyService.shared.syncRegistrations()
     }
 
@@ -94,9 +151,12 @@ final class PresetService: ObservableObject, @unchecked Sendable {
             includeHDR: existing.includesHDR,
             includeConnection: existing.includesConnection,
             includeColor: existing.includesColor,
-            includeNightShift: existing.includes(.nightShift)
+            includeNightShift: existing.includes(.nightShift),
+            headlessOnly: existing.isHeadlessOnly
         )
-        presets[index].displays = DisplayPreset.updatedEntries(old: existing.displays, captured: captured.displays)
+        presets[index].displays = existing.isHeadlessOnly
+            ? captured.displays
+            : DisplayPreset.updatedEntries(old: existing.displays, captured: captured.displays)
         presets[index].nightShift = captured.nightShift
         savePresets()
         activePresetID = id
@@ -105,11 +165,16 @@ final class PresetService: ObservableObject, @unchecked Sendable {
     /// Identity updates directly; a capture is dropped or re-captured only when its inclusion changed, so a
     /// rename keeps stored values.
     func editPreset(id: UUID, name: String, icon: String, colorName: String?,
-                    captures: Set<PresetCapture>) {
+                    captures: Set<PresetCapture>, headlessOnly: Bool = false) {
         guard let index = presets.firstIndex(where: { $0.id == id }) else { return }
         presets[index].name = name
         presets[index].icon = icon
         presets[index].colorName = colorName
+        let wasHeadless = presets[index].isHeadlessOnly
+        presets[index].headlessOnly = headlessOnly ? true : nil
+        if headlessOnly, !wasHeadless {
+            normalizeHeadlessEntries(at: index)
+        }
         savePresets()
         for capture in PresetCapture.allCases
         where presets[index].includes(capture) != captures.contains(capture) {
@@ -172,6 +237,7 @@ final class PresetService: ObservableObject, @unchecked Sendable {
             e.arrangementX = live.bounds.origin.x
             e.arrangementY = live.bounds.origin.y
             e.mirrorSourceUUID = mirrorSourceUUID(of: live, in: displays)
+            e.rotation = live.rotationDegrees
         case .imageAdjustment:
             e.imageAdjustment = imageAdjustment(of: live)
         case .hdr:
@@ -197,260 +263,21 @@ final class PresetService: ObservableObject, @unchecked Sendable {
         }
 
         applyFailure = nil
-        var refused: [PresetApplyFailure.Refusal] = []
-        defer {
-            if let failure = applyFailure {
-                clearErrorLater { [self] in if applyFailure == failure { applyFailure = nil } }
-            }
-        }
+        // Re-read from disk in case the file was edited while Crisp ran (keeps external edits live).
+        loadPresetsIfCurrent()
+        let toApply = presets.first(where: { $0.id == preset.id }) ?? preset
 
-        await unmirrorBeforeReconfigure(of: preset)
-
-        guard let displays = await applyConnection(of: preset) else {
+        let outcome = await PresetApplyEngine.shared.apply(toApply)
+        if outcome.connectionFailure || !outcome.refusedResolutions.isEmpty {
             activePresetID = nil
-            applyFailure = .init(presetID: preset.id, refusals: [])
-            return
-        }
-
-        let onlineUUIDs = Set(displays.filter(\.isOnline).map {
-            CrispVirtualDisplayIdentity.canonicalUUID($0.presetUUID)
-        })
-
-        for entry in preset.displays {
-            guard let display = displays.first(where: { entry.matchesDisplay(uuid: $0.presetUUID) }),
-                  display.isOnline else { continue }
-            let displayID = display.displayID
-            let mirrorsAnother = entry.stableMirrorSourceUUID.map {
-                !$0.isEmpty && $0 != entry.stableDisplayUUID && onlineUUIDs.contains($0)
-            } ?? false
-
-            // Resolution applies only when included, and not for a display that will mirror another
-            // (mirroring adopts the master's).
-            if !mirrorsAnother, let w = entry.width, let h = entry.height,
-               await !applyResolution(of: entry, width: w, height: h, to: display) {
-                refused.append(.init(display: display.name, width: w, height: h))
-            }
-
-            // Before brightness: a reference preset fixes the panel's brightness.
-            applyColor(entry.color, to: display)
-
-            // After the mode, as the disconnect restore does, and before brightness:
-            // the switch moves brightness between DDC and software dimming.
-            if let hdr = entry.hdr, BrightnessBoostService.shared.isHDREnabled(for: display) != hdr {
-                await BrightnessBoostService.shared.setHDRPreference(hdr, for: display)
-            }
-
-            if let brightness = entry.brightness {
-                BrightnessService.shared.setBrightnessSmooth(
-                    brightness * 100.0,
-                    for: display,
-                    isAutoAdjust: false,
-                    duration: 0.5
-                )
-            }
-
-            // Int(exactly:) is nil for NaN, infinity and out-of-range values, where Int() traps.
-            // Skip positioning displays that will mirror another so WindowServer keeps them mirrored.
-            if !mirrorsAnother,
-               let x = entry.arrangementX.flatMap({ Int(exactly: $0.rounded()) }),
-               let y = entry.arrangementY.flatMap({ Int(exactly: $0.rounded()) }) {
-                _ = await ArrangementService.shared.setPosition(
-                    x: x, y: y, for: displayID
-                )
-            }
-
-            if let adjustment = entry.imageAdjustment {
-                GammaService.shared.set(adjustment, for: display, fade: 0.5)
-            }
-        }
-
-        await applyVirtualRefreshRates(of: preset, displays: displays)
-        await applyMirroring(of: preset, displays: displays)
-        applyNightShift(preset.nightShift)
-        // A display that is not connected is skipped and is no failure; a size a display did not take is.
-        if refused.isEmpty {
-            activePresetID = preset.id
+            applyFailure = PresetApplyFailure(presetID: toApply.id, refusals: outcome.refusedResolutions)
         } else {
-            activePresetID = nil
-            applyFailure = .init(presetID: preset.id, refusals: refused)
+            activePresetID = toApply.id
         }
-    }
-
-    /// False when the display did not take the size: no such mode, a failed mode set, or a mirror that failed.
-    private func applyResolution(of entry: DisplayPresetEntry, width w: Int, height h: Int, to display: DisplayInfo) async -> Bool {
-        let displayID = display.displayID
-        guard let route = entry.resolutionRoute(
-            modes: display.availableModes.map { ($0.width, $0.height, $0.isHiDPI) },
-            mirrorStops: MirroredModeService.beyondCapStops(for: display)
-        ) else { return true }
-        Self.log.info("display \(displayID): \(w)x\(h) hiDPI \(entry.isHiDPI ?? false), route \(String(describing: route), privacy: .public)")
-        switch route {
-        case .mode(let index):
-            MirroredModeService.shared.forgetSaved(for: display)
-            let candidate = display.availableModes[index]
-            // The rate the preset saved, else the current one: the first mode of a size
-            // can have another rate, and a monitor goes dark while it changes rate.
-            let preferredRate = VirtualDisplayService.shared.configuredRefreshRate(for: displayID)
-                ?? entry.refreshRate ?? display.currentDisplayMode?.refreshRate
-            let mode = display.availableModes.first(where: { mode in
-                mode.width == candidate.width && mode.height == candidate.height
-                    && mode.isHiDPI == candidate.isHiDPI
-                    && preferredRate.map { abs($0 - mode.refreshRate) < 0.5 } == true
-            }) ?? candidate
-            let currentMode = preferredRate == nil
-                ? display.currentDisplayMode : DisplayMode.currentMode(for: displayID)
-            let alreadyActive = currentMode?.width == mode.width
-                && currentMode?.height == mode.height
-                && currentMode?.isHiDPI == mode.isHiDPI
-                && (preferredRate == nil || abs((currentMode?.refreshRate ?? 0) - mode.refreshRate) < 0.5)
-            if alreadyActive { return true }
-            // Unmirror first (#65) or WindowServer redirects the change to the
-            // virtual source; a failed unmirror leaves the resolution alone.
-            if MirroredModeService.shared.isActive(for: displayID),
-               await !MirroredModeService.shared.restore(display: display) { return false }
-            guard await ResolutionService.shared.setDisplayMode(mode, for: displayID) else { return false }
-            // refreshDisplays() does not re-read the mode of present displays: write it
-            // back (as the manual switch does) or the panel shows the old one.
-            display.currentDisplayMode = mode
-            return true
-        case .mirror:
-            // A beyond-cap size (#65) never enumerates on the physical panel;
-            // mirror mode is the only route there.
-            return await MirroredModeService.shared.apply(display: display, width: w, height: h)
-        case .unavailable:
-            return false
+        let failure = applyFailure
+        if failure != nil {
+            clearErrorLater { [self] in if applyFailure == failure { applyFailure = nil } }
         }
-    }
-
-    /// Breaks hardware mirrors that would block a disconnect or mode change; skips Crisp's #65 beyond-cap
-    /// mirrors (MirroredModeService).
-    private func unmirrorBeforeReconfigure(of preset: DisplayPreset) async {
-        let displays = DisplayManagerAccessor.shared.displays
-        let virtual = VirtualDisplayService.shared
-        let toggle = PhysicalDisplayToggleService.shared
-        let inactiveVirtual = virtual.configs.filter { !virtual.isActive($0.id) }.map(\.displayUUID)
-        let connPlan = preset.connectionPlan(
-            online: Set(displays.filter(\.isOnline).map(\.presetUUID)),
-            disconnected: Set(toggle.disconnected.map(\.uuid) + inactiveVirtual)
-        )
-        let disconnecting = Set(connPlan.disconnect)
-        let currentMirrors = currentHardwareMirrors(in: displays)
-
-        for display in displays where display.isOnline {
-            let uuid = CrispVirtualDisplayIdentity.canonicalUUID(display.presetUUID)
-            guard let sourceUUID = currentMirrors[uuid] else { continue }
-            let entry = preset.displays.first { $0.matchesDisplay(uuid: uuid) }
-            let desired = entry?.stableMirrorSourceUUID
-            let shouldBreak = disconnecting.contains(uuid)
-                || disconnecting.contains(sourceUUID)
-                || (desired != nil && desired != sourceUUID)
-            if shouldBreak {
-                _ = await MirrorService.shared.disableMirror(displayID: display.displayID)
-            }
-        }
-    }
-
-    private func applyMirroring(of preset: DisplayPreset, displays: [DisplayInfo]) async {
-        let onlineDisplays = displays.filter(\.isOnline)
-        let onlineUUIDs = Set(onlineDisplays.map(\.presetUUID))
-        let plan = preset.mirrorPlan(
-            online: onlineUUIDs,
-            currentMirrors: currentHardwareMirrors(in: onlineDisplays)
-        )
-        let byUUID = Dictionary(
-            onlineDisplays.map { (CrispVirtualDisplayIdentity.canonicalUUID($0.presetUUID), $0) },
-            uniquingKeysWith: { first, _ in first }
-        )
-        for uuid in plan.unmirror {
-            guard let display = byUUID[uuid] else { continue }
-            if await MirrorService.shared.disableMirror(displayID: display.displayID) {
-                display.currentDisplayMode = DisplayMode.currentMode(for: display.displayID)
-            }
-        }
-        for link in plan.mirror {
-            guard let target = byUUID[link.targetUUID],
-                  let source = byUUID[link.sourceUUID] else { continue }
-            if await MirrorService.shared.enableMirror(source: source.displayID, target: target.displayID) {
-                target.currentDisplayMode = DisplayMode.currentMode(for: target.displayID)
-            }
-        }
-    }
-
-    /// The hardware mirror master's preset UUID, or empty when unmirrored or mirrored only by Crisp's #65
-    /// helper.
-    private func mirrorSourceUUID(of display: DisplayInfo, in displays: [DisplayInfo]) -> String {
-        if MirroredModeService.shared.isActive(for: display.displayID) { return "" }
-        guard let sourceID = MirrorService.shared.mirrorSource(for: display.displayID),
-              let source = displays.first(where: { $0.displayID == sourceID }) else { return "" }
-        return CrispVirtualDisplayIdentity.canonicalUUID(source.presetUUID)
-    }
-
-    private func currentHardwareMirrors(in displays: [DisplayInfo]) -> [String: String] {
-        var result: [String: String] = [:]
-        for display in displays where display.isOnline {
-            let source = mirrorSourceUUID(of: display, in: displays)
-            if !source.isEmpty {
-                result[CrispVirtualDisplayIdentity.canonicalUUID(display.presetUUID)] = source
-            }
-        }
-        return result
-    }
-
-    private func applyNightShift(_ nightShift: Bool?) {
-        let effects = CoreBrightnessService.shared
-        if let nightShift, effects.nightShiftAvailable, effects.nightShiftEnabled != nightShift {
-            effects.setNightShift(nightShift)
-        }
-    }
-
-    private func applyVirtualRefreshRates(of preset: DisplayPreset, displays: [DisplayInfo]) async {
-        for display in displays where display.isOnline {
-            guard VirtualDisplayService.shared.isVirtualDisplay(display.displayID),
-                  preset.displays.contains(where: {
-                      $0.matchesDisplay(uuid: display.presetUUID) && ($0.width != nil || $0.connected == true)
-                  }) else { continue }
-            await VirtualDisplayService.shared.applyConfiguredRefreshRate(for: display.displayID)
-            display.currentDisplayMode = DisplayMode.currentMode(for: display.displayID)
-        }
-    }
-
-    /// Turns displays on and off first (#211), so the other settings land on the saved display set; returns
-    /// the display list after.
-    private func applyConnection(of preset: DisplayPreset) async -> [DisplayInfo]? {
-        let toggle = PhysicalDisplayToggleService.shared
-        let virtual = VirtualDisplayService.shared
-        let virtualConfigs = Dictionary(uniqueKeysWithValues: virtual.configs.map { ($0.displayUUID, $0) })
-        let displays = DisplayManagerAccessor.shared.displays
-        let inactiveVirtual = virtual.configs.filter { !virtual.isActive($0.id) }.map(\.displayUUID)
-        let plan = preset.connectionPlan(
-            online: Set(displays.filter(\.isOnline).map(\.presetUUID)),
-            disconnected: Set(toggle.disconnected.map(\.uuid) + inactiveVirtual)
-        )
-        // Reconnects first, so a swap never trips the last-screen guard.
-        for uuid in plan.reconnect {
-            if let config = virtualConfigs[uuid] {
-                guard await virtual.setActive(true, configID: config.id) else { return nil }
-            } else {
-                _ = await InputSwitchService.shared.reconnect(uuid: uuid)
-            }
-        }
-        for uuid in plan.disconnect {
-            if let config = virtualConfigs[uuid] {
-                guard await virtual.setActive(false, configID: config.id) else { return nil }
-                continue
-            }
-            guard let display = displays.first(where: { $0.displayUUID == uuid }) else { continue }
-            _ = await toggle.disconnect(display, fromPreset: true)
-        }
-        toggle.displayManager?.refreshDisplays()
-        let refreshed = DisplayManagerAccessor.shared.displays
-        // refreshDisplays loads a returning display's modes in the background; the
-        // resolution below needs them now.
-        for display in refreshed where plan.reconnect.contains(display.displayUUID)
-            || virtual.isVirtualDisplay(display.displayID) {
-            await display.loadDetails()
-        }
-        return refreshed
     }
 
     // MARK: - Capture
@@ -465,10 +292,16 @@ final class PresetService: ObservableObject, @unchecked Sendable {
                              includeHDR: Bool = false,
                              includeConnection: Bool = false,
                              includeColor: Bool = false,
-                             includeNightShift: Bool = false) -> DisplayPreset {
+                             includeNightShift: Bool = false,
+                             headlessOnly: Bool = false) -> DisplayPreset {
         let displays = DisplayManagerAccessor.shared.displays
-        var entries: [DisplayPresetEntry] = displays.compactMap { display in
+        var entries: [DisplayPresetEntry] = displays.compactMap { display -> DisplayPresetEntry? in
             guard display.isOnline else { return nil }
+            let isVirt = VirtualDisplayService.shared.isVirtualDisplay(display.displayID)
+            if headlessOnly && !isVirt {
+                // Physical screens are explicitly off in a Laptop preset; store no geometry for them.
+                return DisplayPresetEntry(displayUUID: display.presetUUID, connected: false)
+            }
             let mode = display.currentDisplayMode
             return DisplayPresetEntry(
                 displayUUID: display.presetUUID,
@@ -479,9 +312,10 @@ final class PresetService: ObservableObject, @unchecked Sendable {
                 brightness: includeBrightness ? display.brightness / 100.0 : nil,
                 arrangementX: includeArrangement ? display.bounds.origin.x : nil,
                 arrangementY: includeArrangement ? display.bounds.origin.y : nil,
+                rotation: includeArrangement ? display.rotationDegrees : nil,
                 imageAdjustment: includeImageAdjustment ? imageAdjustment(of: display) : nil,
                 hdr: includeHDR ? hdr(of: display) : nil,
-                connected: includeConnection ? true : nil,
+                connected: (includeConnection || headlessOnly) ? true : nil,
                 color: includeColor ? color(of: display) : nil,
                 mirrorSourceUUID: includeArrangement ? mirrorSourceUUID(of: display, in: displays) : nil
             )
@@ -489,6 +323,16 @@ final class PresetService: ObservableObject, @unchecked Sendable {
         if includeConnection { entries += offEntries(excluding: entries) }
         var preset = DisplayPreset(name: name, icon: icon, displays: entries)
         if includeNightShift { preset.nightShift = CoreBrightnessService.shared.nightShiftEnabled }
+        if headlessOnly {
+            preset.headlessOnly = true
+            // Every Crisp virtual config that was OFF during capture must be explicitly off,
+            // except the currently active ones just captured above; physical entries are marked false
+            // in preset metadata via headlessOnly on apply, never hidden.
+            let activeIDs = Set(entries.map(\.stableDisplayUUID))
+            preset.displays += VirtualDisplayService.shared.configs
+                .filter { !VirtualDisplayService.shared.isActive($0.id) && !activeIDs.contains($0.displayUUID) }
+                .map { DisplayPresetEntry(displayUUID: $0.displayUUID, connected: false) }
+        }
         return preset
     }
 
@@ -499,7 +343,7 @@ final class PresetService: ObservableObject, @unchecked Sendable {
         let virtual = VirtualDisplayService.shared
         let recorded = Set((entries + result).map(\.stableDisplayUUID))
         result += virtual.configs
-            .filter { !virtual.isActive($0.id) && !recorded.contains($0.displayUUID) }
+            .filter { !virtual.isActive($0.id) && !recorded.contains(CrispVirtualDisplayIdentity.canonicalUUID($0.displayUUID)) }
             .map { DisplayPresetEntry(displayUUID: $0.displayUUID, connected: false) }
         return result
     }
@@ -508,6 +352,13 @@ final class PresetService: ObservableObject, @unchecked Sendable {
         var adjustment = GammaService.shared.loadSavedState(for: display) ?? GammaAdjustment()
         adjustment.isPaused = false
         return adjustment
+    }
+
+    private func mirrorSourceUUID(of display: DisplayInfo, in displays: [DisplayInfo]) -> String {
+        if MirroredModeService.shared.isActive(for: display.displayID) { return "" }
+        guard let sourceID = MirrorService.shared.mirrorSource(for: display.displayID),
+              let source = displays.first(where: { $0.displayID == sourceID }) else { return "" }
+        return CrispVirtualDisplayIdentity.canonicalUUID(source.presetUUID)
     }
 
     private func hdr(of display: DisplayInfo) -> Bool? {

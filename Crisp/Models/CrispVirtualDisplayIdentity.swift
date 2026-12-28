@@ -16,4 +16,8 @@ enum CrispVirtualDisplayIdentity {
               parsed.uuidString.hasPrefix("0000EEEE-") else { return value }
         return String(parsed.uuidString.prefix(28)) + "00000000"
     }
+
+    static func isCrispVirtualUUID(_ value: String) -> Bool {
+        canonicalUUID(value).uppercased().hasPrefix("0000EEEE-")
+    }
 }

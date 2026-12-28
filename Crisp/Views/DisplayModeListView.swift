@@ -48,6 +48,7 @@ final class DisplayModeController: ObservableObject {
     }
 
     var currentMode: DisplayMode? { display.currentDisplayMode }
+    private var isCrispVirtual: Bool { VirtualDisplayService.shared.isVirtualDisplay(display.displayID) }
 
     /// Cached; the relay above invalidates it.
     var resolutionGroups: [ResolutionGroup] {
@@ -120,6 +121,11 @@ final class DisplayModeController: ObservableObject {
                 let ar = Double(group.width) / Double(group.height)
                 return abs(ar - nativeAR) / nativeAR < 0.02
                     || group.modes.contains { $0.id == currentMode?.id }
+            }
+            if isCrispVirtual {
+                // Crisp virtual displays declare their own clean HiDPI ladder: show every
+                // 2x HiDPI size plus native Default, without hiding twinless ladder steps.
+                return group.isHiDPI || group.isDefault
             }
             // External with the dense ladder: only sizes with a low-res twin; injected steps stay on the
             // slider only.
@@ -273,9 +279,32 @@ final class DisplayModeController: ObservableObject {
 
     var sliderModes: [DisplayMode] {
         if let cachedSliderModes { return cachedSliderModes }
-        let computed = display.isBuiltin ? builtinLooksLikeModes : smoothModes
+        let computed = display.isBuiltin ? builtinLooksLikeModes : (isCrispVirtual ? virtualLooksLikeModes : smoothModes)
         cachedSliderModes = computed
         return computed
+    }
+
+    /// Crisp virtual display "looks like" stops: every HiDPI size the virtual display declared,
+    /// plus its top native 1x stop on the far right for maximum space.
+    private var virtualLooksLikeModes: [DisplayMode] {
+        let (nativeW, nativeH) = display.nativeResolution
+        let nativeAR = Double(nativeW) / Double(nativeH)
+        var seen = Set<String>()
+        let ladder = display.availableModes
+            .filter { mode in
+                guard mode.isHiDPI else { return false }
+                let ar = Double(mode.width) / Double(mode.height)
+                return abs(ar - nativeAR) / max(nativeAR, 0.01) < 0.02
+            }
+            .sorted { $0.refreshRate > $1.refreshRate }
+            .filter { seen.insert("\($0.width)x\($0.height)").inserted }
+        var stops = ladder
+        if let oneX = display.availableModes.first(where: {
+            !$0.isHiDPI && $0.width == nativeW && $0.height == nativeH
+        }) {
+            stops.append(oneX)
+        }
+        return stops.sorted { $0.width == $1.width ? $0.height < $1.height : $0.width < $1.width }
     }
 
     /// Native-aspect HiDPI stops, one per size, ascending (same 2% aspect test as resolutionGroups).
@@ -517,7 +546,7 @@ struct ResolutionSliderBlock: View {
     /// External displays only: built-ins already scale via System Settings.
     @ViewBuilder
     private var smoothScaling: some View {
-        if !display.isBuiltin {
+        if !display.isBuiltin && !isCrispVirtual {
             smoothScalingSection
         }
     }

@@ -337,7 +337,8 @@ final class CrispControlServer {
         var config: VirtualDisplayService.VirtualDisplayConfig
         switch edit.action {
         case .create:
-            config = .init(name: edit.name ?? String(localized: "Virtual Display"), width: edit.width, height: edit.height)
+            config = .init(name: edit.name ?? String(localized: "Virtual Display"), width: edit.width,
+                           height: edit.height, refreshRate: edit.refreshRate, hiDPI: edit.hiDPI)
         case .reconfigure(let id), .remove(let id):
             guard let saved = service.configs.first(where: { $0.id.uuidString == id }) else {
                 return CrispControlModel.encode(.failure("virtual display not found"))
@@ -352,6 +353,7 @@ final class CrispControlServer {
         config.width = edit.width
         config.height = edit.height
         config.refreshRate = edit.refreshRate
+        config.hiDPI = edit.hiDPI
         config.startsHiDPI = edit.hiDPI
         if case .create = edit.action {
             guard await service.addAndCreate(config) else {
@@ -367,7 +369,7 @@ final class CrispControlServer {
         let service = VirtualDisplayService.shared
         return CrispControlVirtualDisplay(
             id: config.id.uuidString, name: config.name, width: config.width, height: config.height,
-            hiDPI: config.startsHiDPI == true, active: service.isActive(config.id),
+            hiDPI: config.effectiveHiDPI, active: service.isActive(config.id),
             refreshRate: config.refreshRate, displayID: service.displayID(of: config.id)
         )
     }
@@ -441,13 +443,14 @@ final class CrispControlServer {
         if let failure = service.applyFailure, failure.presetID == preset.id {
             return CrispControlModel.encode(.failure(failure.controlText))
         }
+        let current = service.presets.first(where: { $0.id == preset.id }) ?? preset
         // applyPreset skips an offline display silently; say which. Read after the apply, which can turn
         // displays on and off (#211).
         let online = displayManager.displays.filter(\.isOnline).map(\.presetUUID)
-        let skipped = preset.displays
+        let skipped = current.displays
             .filter { entry in entry.connected != false && !online.contains(where: { entry.matchesDisplay(uuid: $0) }) }
             .map(\.displayUUID)
-        return CrispControlModel.encode(.success(preset: Self.listed(preset), skippedDisplays: skipped))
+        return CrispControlModel.encode(.success(preset: Self.listed(current), skippedDisplays: skipped))
     }
 
     private func hdrResponse(

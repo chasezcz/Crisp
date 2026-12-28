@@ -14,6 +14,9 @@ struct DisplayPresetEntry: Codable, Identifiable {
     var brightness: Double?       // optional brightness 0.0-1.0
     var arrangementX: Double?     // optional position
     var arrangementY: Double?
+    /// Rotation in degrees (0, 90, 180, 270) for physical displays on Apple Silicon.
+    /// Stored under Arrangement; nil leaves rotation unchanged (legacy presets).
+    var rotation: Int? = nil
     /// nil = not included (every preset saved before #188). A stored neutral value is included
     /// and resets the display to neutral on apply.
     var imageAdjustment: GammaAdjustment? = nil
@@ -45,7 +48,7 @@ struct DisplayPresetEntry: Codable, Identifiable {
         switch capture {
         case .resolution: width = nil; height = nil; isHiDPI = nil; refreshRate = nil
         case .brightness: brightness = nil
-        case .arrangement: arrangementX = nil; arrangementY = nil; mirrorSourceUUID = nil
+        case .arrangement: arrangementX = nil; arrangementY = nil; mirrorSourceUUID = nil; rotation = nil
         case .imageAdjustment: imageAdjustment = nil
         case .hdr: hdr = nil
         case .connection: connected = nil
@@ -71,10 +74,18 @@ struct DisplayPreset: Codable, Identifiable {
     /// Night Shift on or off (#370). One setting for the whole Mac, so stored once per preset.
     /// nil = not included (every preset saved before #370).
     var nightShift: Bool? = nil
+    /// "Laptop / Remote-only" preset: applying it disconnects EVERY physical display
+    /// and leaves only the Crisp virtual displays explicitly marked connected in this preset.
+    /// nil/false keeps standard per-entry connection planning.
+    var headlessOnly: Bool? = nil
+
+    var isHeadlessOnly: Bool { headlessOnly == true }
 
     var includesResolution: Bool { displays.contains { $0.width != nil } }
     var includesBrightness: Bool { displays.contains { $0.brightness != nil } }
-    var includesArrangement: Bool { displays.contains { $0.arrangementX != nil || $0.mirrorSourceUUID != nil } }
+    var includesArrangement: Bool {
+        displays.contains { $0.arrangementX != nil || $0.mirrorSourceUUID != nil || $0.rotation != nil }
+    }
     var includesImageAdjustment: Bool { displays.contains { $0.imageAdjustment != nil } }
     var includesHDR: Bool { displays.contains { $0.hdr != nil } }
     var includesConnection: Bool { displays.contains { $0.connected != nil } }
@@ -134,15 +145,34 @@ struct PresetConnectionPlan: Equatable {
 }
 
 extension DisplayPreset {
-    func connectionPlan(online: Set<String>, disconnected: Set<String>) -> PresetConnectionPlan {
+    /// True only when a `headlessOnly` preset keeps at least one Crisp virtual display on.
+    /// Without a virtual target, disconnecting every physical screen would be unsafe, so
+    /// headless physical-off is suppressed and standard per-entry rules apply.
+    var canEnterHeadlessOnly: Bool {
+        isHeadlessOnly && displays.contains { entry in
+            entry.connected == true && CrispVirtualDisplayIdentity.isCrispVirtualUUID(entry.stableDisplayUUID)
+        }
+    }
+
+    func connectionPlan(online: Set<String>, disconnected: Set<String>,
+                        physicalOnline: Set<String> = []) -> PresetConnectionPlan {
         var plan = PresetConnectionPlan()
         let online = Set(online.map(CrispVirtualDisplayIdentity.canonicalUUID))
         let disconnected = Set(disconnected.map(CrispVirtualDisplayIdentity.canonicalUUID))
+        let physical = Set(physicalOnline.map(CrispVirtualDisplayIdentity.canonicalUUID))
         for entry in displays {
             if entry.connected == true, disconnected.contains(entry.stableDisplayUUID) {
                 plan.reconnect.append(entry.stableDisplayUUID)
             } else if entry.connected == false, online.contains(entry.stableDisplayUUID) {
                 plan.disconnect.append(entry.stableDisplayUUID)
+            }
+        }
+        if canEnterHeadlessOnly {
+            // A Laptop/Remote-only preset disconnects EVERY online physical display,
+            // even one not listed in preset.displays, only when a Crisp virtual screen
+            // is explicitly marked connected to hold the session.
+            for uuid in physical where online.contains(uuid) && !plan.disconnect.contains(uuid) {
+                plan.disconnect.append(uuid)
             }
         }
         return plan

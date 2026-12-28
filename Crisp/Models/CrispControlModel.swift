@@ -968,14 +968,16 @@ enum CrispControlCLIModel {
             applied. Refused while another preset is being applied.
             """),
         Entry(group: .virtual, usage: "virtual list", summary: "List virtual displays", detail: """
-            Each virtual display carries id, name, width, height, refreshRate, hiDPI (Start
-            in HiDPI) and active, which is true while it is on, and displayID while it is on.
+            Each virtual display carries id, name, width, height (logical points / looks-like
+            size), refreshRate, hiDPI (HiDPI enabled) and active, which is true while it is on,
+            and displayID while it is on.
             """),
         Entry(group: .virtual, usage: "virtual create <options>", summary: "Create a virtual display", detail: """
-            Options: --width and --height in pixels (required, 640 to 8192 by 480 to 8192),
-            --refresh 50|60|75|120|144 (60), --hidpi or --no-hidpi (start at half size, even
-            sizes only; off), --name <name>. The same as + in Advanced Settings > Virtual
-            Displays: saved and turned on. The reply carries its id and displayID.
+            Options: --width and --height in logical points / looks-like size (required,
+            640 to 8192 by 480 to 8192), --refresh 50|60|75|120|144 (60), --hidpi or --no-hidpi
+            (HiDPI on; on by default in the editor, off for CLI create), --name <name>.
+            HiDPI needs an even width and height. The same as + in Advanced Settings >
+            Virtual Displays: saved and turned on. The reply carries its id and displayID.
             """),
         Entry(group: .virtual, usage: "virtual reconfigure <virtual> <options>", summary: "Change a virtual display", detail: """
             The options of 'virtual create'; what you leave out stays. It keeps its identity,
