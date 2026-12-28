@@ -1,5 +1,6 @@
 name: Nexus Build
 on:
+  workflow_dispatch:
   push:
     branches: ['feat/**', 'main']
     tags: ['v*']
@@ -10,19 +11,22 @@ jobs:
       - uses: actions/checkout@v4
       - name: Install prebuilt SwiftLint and XcodeGen (no source build)
         run: |
-          mkdir -p "$RUNNER_TEMP/tools/swiftlint" "$RUNNER_TEMP/tools/xcodegen"
-          curl -fsSL "https://github.com/realm/SwiftLint/releases/download/0.65.1/SwiftLint.amd64.zip" -o "$RUNNER_TEMP/swiftlint.zip"
-          ditto -x -k "$RUNNER_TEMP/swiftlint.zip" "$RUNNER_TEMP/tools/swiftlint"
+          mkdir -p "$RUNNER_TEMP/bin" "$RUNNER_TEMP/xcodegen-root"
+          curl -fsSL "https://github.com/realm/SwiftLint/releases/download/0.65.1/portable_swiftlint.zip" -o "$RUNNER_TEMP/swiftlint.zip"
+          ditto -x -k "$RUNNER_TEMP/swiftlint.zip" "$RUNNER_TEMP/swiftlint-unpacked"
+          cp "$RUNNER_TEMP/swiftlint-unpacked/swiftlint" "$RUNNER_TEMP/bin/swiftlint"
+          chmod +x "$RUNNER_TEMP/bin/swiftlint"
+
           curl -fsSL "https://github.com/yonaskolb/XcodeGen/releases/download/2.49.1/xcodegen.zip" -o "$RUNNER_TEMP/xcodegen.zip"
-          ditto -x -k "$RUNNER_TEMP/xcodegen.zip" "$RUNNER_TEMP/tools/xcodegen"
-          ls -la "$RUNNER_TEMP/tools/swiftlint" "$RUNNER_TEMP/tools/xcodegen"
-          SWIFTLINT_BIN=$(find "$RUNNER_TEMP/tools/swiftlint" -name swiftlint -type f -perm +111 | head -n 1)
-          XCODEGEN_BIN=$(find "$RUNNER_TEMP/tools/xcodegen" -name xcodegen -type f -perm +111 | head -n 1)
-          if [ -z "$SWIFTLINT_BIN" ]; then SWIFTLINT_BIN=$(find "$RUNNER_TEMP/tools/swiftlint" -name swiftlint -type f | head -n 1); chmod +x "$SWIFTLINT_BIN"; fi
-          if [ -z "$XCODEGEN_BIN" ]; then XCODEGEN_BIN=$(find "$RUNNER_TEMP/tools/xcodegen" -name xcodegen -type f | head -n 1); chmod +x "$XCODEGEN_BIN"; fi
-          sudo ln -sf "$SWIFTLINT_BIN" /usr/local/bin/swiftlint
-          sudo ln -sf "$XCODEGEN_BIN" /usr/local/bin/xcodegen
-          xattr -cr "$RUNNER_TEMP/tools"
+          ditto -x -k "$RUNNER_TEMP/xcodegen.zip" "$RUNNER_TEMP/xcodegen-root"
+          chmod +x "$RUNNER_TEMP/xcodegen-root/xcodegen/bin/xcodegen"
+          mkdir -p "$RUNNER_TEMP/bin-xcodegen"
+          ln -sf "$RUNNER_TEMP/xcodegen-root/xcodegen/bin/xcodegen" "$RUNNER_TEMP/bin-xcodegen/xcodegen"
+
+          xattr -cr "$RUNNER_TEMP/swiftlint-unpacked" "$RUNNER_TEMP/xcodegen-root"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+          echo "$RUNNER_TEMP/xcodegen-root/xcodegen/bin" >> "$GITHUB_PATH"
+          export PATH="$RUNNER_TEMP/bin:$RUNNER_TEMP/xcodegen-root/xcodegen/bin:$PATH"
           swiftlint version
           xcodegen version
       - name: SwiftLint (strict)
@@ -93,7 +97,11 @@ jobs:
             TAG="v1.8.2-nexus-r${GITHUB_RUN_NUMBER}"
           fi
           echo "Publishing $TAG"
-          gh release create "$TAG" build/Crisp-app.zip Crisp.dmg \
-            --repo "$GITHUB_REPOSITORY" \
-            --title "Crisp $TAG (local fork build)" \
-            --notes "Self-built fork build from commit $GITHUB_SHA. Signed with Crisp Dev certificate."
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" build/Crisp-app.zip Crisp.dmg --clobber --repo "$GITHUB_REPOSITORY"
+          else
+            gh release create "$TAG" build/Crisp-app.zip Crisp.dmg \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "Crisp $TAG (local fork build)" \
+              --notes "Self-built fork build from commit $GITHUB_SHA. Signed with Crisp Dev certificate."
+          fi
