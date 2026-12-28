@@ -1,0 +1,10 @@
+name: probe3
+on:
+  push:
+    branches: ['ci/probe3']
+jobs:
+  p14:
+    runs-on: macos-14
+    timeout-minutes: 5
+    steps:
+      - run: uname -m; sw_vers; ls -d /Applications/Xcode*.app; xcodebuild -version
