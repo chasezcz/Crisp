@@ -76,6 +76,12 @@ test: vendor
 		-destination 'platform=macOS' CODE_SIGNING_ALLOWED=NO \
 		SWIFT_TREAT_WARNINGS_AS_ERRORS=YES
 
+test-models: vendor
+	xcodegen generate
+	xcodebuild -quiet test -project Crisp.xcodeproj -scheme CrispModels \
+		-destination 'platform=macOS' CODE_SIGNING_ALLOWED=NO \
+		SWIFT_TREAT_WARNINGS_AS_ERRORS=YES
+
 lint:
 	@command -v swiftlint >/dev/null || { echo "SwiftLint not installed: brew install swiftlint"; exit 1; }
 	swiftlint lint --strict --quiet

@@ -129,3 +129,10 @@ schemes:
     build:
       targets:
         crispctl: all
+  CrispModels:
+    build:
+      targets:
+        CrispTests: all
+    test:
+      targets:
+        - CrispTests
