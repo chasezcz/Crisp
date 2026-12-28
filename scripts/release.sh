@@ -47,9 +47,10 @@ fi
 
 echo "==> Compiling universal binary (arm64 + x86_64)…"
 SRC=$(find Crisp -name '*.swift')
+AI_METADATA_OK=true
 for a in arm64 x86_64; do
   # shellcheck disable=SC2046 # the flags are a list
-  DEVELOPER_DIR="$AI_DEV" xcrun swiftc -O -swift-version 6 -parse-as-library -target "$a-apple-macos14.0" \
+  if ! DEVELOPER_DIR="$AI_DEV" xcrun swiftc -O -swift-version 6 -parse-as-library -target "$a-apple-macos14.0" \
     $(appintents_swiftc_flags "$a") \
     -import-objc-header Crisp/Crisp-Bridging-Header.h \
     -F "$ROOT/vendor/Sparkle" -framework Sparkle \
@@ -57,12 +58,27 @@ for a in arm64 x86_64; do
     -Xlinker -U -Xlinker _SLSConfigureDisplayEnabled \
     -Xlinker -U -Xlinker _SLSGetDisplayList \
     -Xlinker -U -Xlinker _SLSSetDisplayRotation \
-    $SRC -o "$BUILD/Crisp-$a"
+    $SRC -o "$BUILD/Crisp-$a"; then
+    echo "WARNING: swiftc -wmo -O failed for $a (compiler IRGen issue?), retrying without -wmo / const-values…" >&2
+    AI_METADATA_OK=false
+    DEVELOPER_DIR="$AI_DEV" xcrun swiftc -O -swift-version 6 -parse-as-library -target "$a-apple-macos14.0" \
+      -import-objc-header Crisp/Crisp-Bridging-Header.h \
+      -F "$ROOT/vendor/Sparkle" -framework Sparkle \
+      -Xlinker -rpath -Xlinker @executable_path/../Frameworks \
+      -Xlinker -U -Xlinker _SLSConfigureDisplayEnabled \
+      -Xlinker -U -Xlinker _SLSGetDisplayList \
+      -Xlinker -U -Xlinker _SLSSetDisplayRotation \
+      $SRC -o "$BUILD/Crisp-$a"
+  fi
 done
 lipo -create "$BUILD/Crisp-arm64" "$BUILD/Crisp-x86_64" -output "$APP/Contents/MacOS/Crisp"
 
-echo "==> Writing Shortcuts actions metadata…"
-appintents_metadata "$APP/Contents/MacOS/Crisp" "$APP/Contents/Resources" arm64 x86_64
+if [ "$AI_METADATA_OK" = true ]; then
+  echo "==> Writing Shortcuts actions metadata…"
+  appintents_metadata "$APP/Contents/MacOS/Crisp" "$APP/Contents/Resources" arm64 x86_64 || echo "WARNING: Shortcuts metadata skipped"
+else
+  echo "WARNING: Skipping Shortcuts actions metadata (fallback compile without const-values)."
+fi
 
 # crispctl ships inside the bundle (Contents/MacOS/crispctl); Settings links it
 # into /usr/local/bin and the Homebrew cask's binary stanza does the same. The

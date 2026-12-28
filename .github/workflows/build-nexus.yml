@@ -35,7 +35,7 @@ jobs:
         run: make typecheck-x86
       - name: Localization checks
         run: |
-          make loc-check
+          python3 scripts/check-translations.py Crisp/Resources/Localizable.xcstrings
           python3 scripts/check-format-specifiers.py Crisp/Resources/Localizable.xcstrings
       - name: Build release DMG + Crisp-app.zip
         run: |
