@@ -17,8 +17,8 @@ permissions:
   contents: write
 
 concurrency:
-  group: fork-ci-${{ github.ref }}
-  cancel-in-progress: true
+  group: fork-ci-${{ github.event_name == 'workflow_dispatch' && 'release' || 'push' }}-${{ github.ref }}
+  cancel-in-progress: ${{ !(github.event_name == 'workflow_dispatch' && inputs.tag != '') }}
 
 jobs:
   check:
