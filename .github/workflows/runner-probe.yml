@@ -1,5 +1,7 @@
 name: Runner Probe
 on:
+  push:
+    branches: ['feat/**']
   workflow_dispatch:
 jobs:
   ubuntu:
