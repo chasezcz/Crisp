@@ -184,6 +184,22 @@ final class PresetApplyEngine {
                   !displays.contains(where: { entry.matchesDisplay(uuid: $0.presetUUID) && $0.isOnline }) else { continue }
             _ = await InputSwitchService.shared.reconnect(uuid: entry.stableDisplayUUID)
         }
+
+        // Physical display reconnects are asynchronous: wait until every physical display this
+        // preset wants ON is actually back in CGGetOnlineDisplayList before we turn other screens off.
+        let wantedPhysical = preset.displays
+            .filter { $0.connected == true && !CrispVirtualDisplayIdentity.isCrispVirtualUUID($0.stableDisplayUUID) }
+            .map(\.stableDisplayUUID)
+        if !wantedPhysical.isEmpty {
+            for _ in 0..<60 {
+                let onlinePhys = Set(CGHelpers.onlineDisplays().map { DisplayInfo.presetUUIDStatic(for: $0) })
+                    .map(CrispVirtualDisplayIdentity.canonicalUUID)
+                let onlineSet = Set(onlinePhys)
+                if wantedPhysical.allSatisfy({ onlineSet.contains($0) }) { break }
+                try? await Task.sleep(nanoseconds: 200_000_000)
+            }
+        }
+        PhysicalDisplayToggleService.shared.displayManager?.refreshDisplays()
         return true
     }
 

@@ -944,7 +944,6 @@ final class PhysicalDisplayToggleService: ObservableObject {
 // MARK: - Reconcile / Wake restore
 
 extension PhysicalDisplayToggleService {
-// MARK: - Reconcile / Wake restore
 
 /// Re-applies a remembered disconnect once its display is back online (reboot, replug, or
 /// macOS re-enabling it) so it doesn't have to be redone by hand every boot (issue #93);
