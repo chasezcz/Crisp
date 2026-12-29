@@ -21,10 +21,12 @@ class ArrangementService {
     @discardableResult
     func applyLayout(origins: [(id: CGDirectDisplayID, x: Int, y: Int)],
                      mainID: CGDirectDisplayID?) async -> Bool {
-        guard !origins.isEmpty else { return true }
-        var normalized = origins
-        if let mainID, let anchor = origins.first(where: { $0.id == mainID }) {
-            normalized = origins.map { ($0.id, $0.x - anchor.x, $0.y - anchor.y) }
+        // AirPlay targets belong to Screen Mirroring; never reposition them in a preset layout.
+        let clean = origins.filter { !AirPlayDisplayGuard.isAirPlayDisplay($0.id) }
+        guard !clean.isEmpty else { return true }
+        var normalized = clean
+        if let mainID, let anchor = clean.first(where: { $0.id == mainID }) {
+            normalized = clean.map { ($0.id, $0.x - anchor.x, $0.y - anchor.y) }
         }
         return await applyOrigins(normalized)
     }

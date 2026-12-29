@@ -20,7 +20,9 @@ final class MirrorService: @unchecked Sendable {
     @discardableResult
     func enableMirror(source: CGDirectDisplayID, target: CGDirectDisplayID) async -> Bool {
         // Mirroring a display onto itself is invalid and causes undefined CG behaviour.
-        guard source != target else {
+        guard source != target else { return false }
+        // AirPlay (Screen Mirroring) targets manage their own mirroring state in macOS.
+        guard !AirPlayDisplayGuard.isAirPlayDisplay(source), !AirPlayDisplayGuard.isAirPlayDisplay(target) else {
             return false
         }
         return await CGHelpers.runWithTimeout(seconds: 10, fallback: false) {
@@ -47,6 +49,7 @@ final class MirrorService: @unchecked Sendable {
 
     @discardableResult
     func disableMirror(displayID: CGDirectDisplayID) async -> Bool {
+        guard !AirPlayDisplayGuard.isAirPlayDisplay(displayID) else { return false }
         return await CGHelpers.runWithTimeout(seconds: 10, fallback: false) {
             var config: CGDisplayConfigRef?
             guard CGBeginDisplayConfiguration(&config) == .success,

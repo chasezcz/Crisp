@@ -165,7 +165,7 @@ struct AdvancedGeneralTab: View {
 
 // MARK: - Keyboard
 
-/// Curated global-shortcut actions (#61, #160, #23). Per-preset shortcuts live on the presets.
+/// Curated global-shortcut actions (#61, #160, #23).
 struct AdvancedKeyboardTab: View {
     @ObservedObject private var settings = SettingsService.shared
     @ObservedObject private var displayToggle = PhysicalDisplayToggleService.shared
@@ -601,6 +601,7 @@ private struct AdvancedDisplayPage: View {
                 }
                 if PhysicalDisplayToggleService.shared.isSupported,
                    !display.isAirPlayScreen,
+                   !VirtualDisplayService.shared.isVirtualDisplay(display.displayID),
                    !PhysicalDisplayToggleService.shared.wouldLeaveNoActiveDisplay(display.displayID) {
                     CenteredRow(title: "Disconnect Display",
                                 detail: Text("Stays disconnected until you reconnect it from the menu bar.")) {

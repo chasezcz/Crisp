@@ -80,8 +80,8 @@ struct PresetRow: View {
 
     @State private var isHovered = false
     @FocusState private var nameFocused: Bool
-    /// Spinner only when applying outlasts a beat, or an instant apply would flash it every time the shortcut
-    /// fires.
+    /// Spinner only when applying outlasts a beat, or an instant apply would flash it every time the row
+    /// is clicked.
     @State private var showSpinner = false
 
     /// Resolutions this preset sets, shown as a hover tooltip; nil when it sets none.
@@ -152,13 +152,6 @@ struct PresetRow: View {
                 .rowButton(apply)
 
             Spacer()
-
-            // Right-aligned like a native menu key equivalent (#61).
-            if let combo = preset.shortcut?.display {
-                Text(verbatim: combo)
-                    .font(.callout)
-                    .foregroundColor(.secondaryReadable)
-            }
 
             Image(systemName: "checkmark")
                 .font(.system(size: 12, weight: .semibold))

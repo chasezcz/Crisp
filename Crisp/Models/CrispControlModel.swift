@@ -899,8 +899,8 @@ enum CrispControlCLIModel {
             """),
         Entry(group: .display, usage: "display disconnect <display>", summary: "Take a display out of the layout", detail: """
             The same as Disconnect Display in the menu; refused if it would leave no
-            active display, and always refused for AirPlay (Screen Mirroring) displays,
-            which are controlled manually in Screen Mirroring. Apple Silicon only.
+            active display, and always refused for AirPlay (Screen Mirroring) displays
+            and Crisp virtual displays, which have their own switches. Apple Silicon only.
             Asking for the state a display is already in succeeds and changes nothing.
             The reply comes after the window server has answered.
             """),

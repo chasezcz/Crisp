@@ -64,30 +64,28 @@ final class PresetLayoutPlanTests: XCTestCase {
         }
     }
 
-    func testHeadlessOnlyRequiresAtLeastOneConnectedVirtualDisplay() {
+    func testSceneRemembersPhysicalAndVirtualSwitchesWithoutSpecialMode() {
         let vUUID = CrispVirtualDisplayIdentity.uuid(productID: 0x11112222, serialNumber: 0x33334444)
-        let safe = DisplayPreset(name: "Headless", icon: "laptopcomputer", displays: [
+        let remote = DisplayPreset(name: "Remote", icon: "display", displays: [
             DisplayPresetEntry(displayUUID: "PHYS", connected: false),
             DisplayPresetEntry(displayUUID: vUUID, connected: true)
-        ], headlessOnly: true)
-        XCTAssertTrue(safe.canEnterHeadlessOnly)
-        let plan = safe.connectionPlan(online: ["PHYS"], disconnected: [], physicalOnline: ["PHYS"])
+        ])
+        let plan = remote.connectionPlan(online: ["PHYS"], disconnected: [])
         XCTAssertEqual(plan.disconnect, ["PHYS"])
+        XCTAssertTrue(plan.reconnect.isEmpty)
 
-        let unsafe = DisplayPreset(name: "Empty", icon: "laptopcomputer", displays: [
-            DisplayPresetEntry(displayUUID: "PHYS", connected: false),
-            DisplayPresetEntry(displayUUID: vUUID, connected: false)
-        ], headlessOnly: true)
-        XCTAssertFalse(unsafe.canEnterHeadlessOnly)
+        let onlinePlan = remote.connectionPlan(online: [], disconnected: [vUUID])
+        XCTAssertEqual(onlinePlan.reconnect, [CrispVirtualDisplayIdentity.canonicalUUID(vUUID)])
+        XCTAssertEqual(onlinePlan.disconnect, [])
     }
 
-    func testConnectionIssuesDetectStuckPhysicalScreenAndFailedRequiredReconnect() {
-        let preset = DisplayPreset(name: "Laptop", icon: "laptopcomputer", displays: [
+    func testConnectionIssuesReportStuckScreenAndFailedRequiredReconnect() {
+        let preset = DisplayPreset(name: "Scene", icon: "display", displays: [
             DisplayPresetEntry(displayUUID: "PHYS1", connected: false),
             DisplayPresetEntry(displayUUID: "PHYS2", connected: true)
-        ], headlessOnly: true)
+        ])
         let issues = PresetLayoutPlan.connectionIssues(
-            preset: preset, onlineUUIDs: ["PHYS1"], onlinePhysicalUUIDs: ["PHYS1"],
+            preset: preset, onlineUUIDs: ["PHYS1"],
             requiredReconnectUUIDs: ["PHYS2"]
         )
         XCTAssertEqual(Set(issues.map(\.displayUUID)), ["PHYS1", "PHYS2"])
@@ -97,17 +95,33 @@ final class PresetLayoutPlanTests: XCTestCase {
         let airPlay = "133DBF7C-C119-43A4-B6F0-3632F79E8D58"
         let preset = DisplayPreset(name: "Remote", icon: "display", displays: [
             DisplayPresetEntry(displayUUID: airPlay, connected: false)
-        ], headlessOnly: true)
+        ])
         let issues = PresetLayoutPlan.connectionIssues(
-            preset: preset, onlineUUIDs: [airPlay], onlinePhysicalUUIDs: [airPlay],
+            preset: preset, onlineUUIDs: [airPlay],
             requiredReconnectUUIDs: [], exemptUUIDs: [airPlay]
         )
         XCTAssertTrue(issues.isEmpty)
         let withoutExemption = PresetLayoutPlan.connectionIssues(
-            preset: preset, onlineUUIDs: [airPlay], onlinePhysicalUUIDs: [airPlay],
+            preset: preset, onlineUUIDs: [airPlay],
             requiredReconnectUUIDs: []
         )
         XCTAssertFalse(withoutExemption.isEmpty)
+    }
+
+    func testLegacyHeadlessAndShortcutFieldsAreIgnoredOnDecode() throws {
+        let legacy = Data("""
+        {"id":"11111111-2222-3333-4444-555555555555","name":"Remote","icon":"laptopcomputer",
+         "headlessOnly":true,
+         "shortcut":{"keyCode":45,"carbonModifiers":6400,"keyLabel":"N"},
+         "displays":[{"id":"99999999-8888-7777-6666-555555555555","displayUUID":"0000EEEE-4F5D-1FC9-F211-444900000000",
+         "connected":true,"width":2560,"height":1440,"arrangementX":0,"arrangementY":0}]}
+        """.utf8)
+        let preset = try JSONDecoder().decode(DisplayPreset.self, from: legacy)
+        let encoded = try JSONEncoder().encode(preset)
+        let json = String(decoding: encoded, as: UTF8.self)
+        XCTAssertFalse(json.contains("headlessOnly"))
+        XCTAssertFalse(json.contains("shortcut"))
+        XCTAssertTrue(preset.includesConnection)
     }
 
     func testLegacyPresetWithoutRotationDecodesAndKeepsCompatibility() throws {
@@ -117,8 +131,6 @@ final class PresetLayoutPlanTests: XCTestCase {
          "width":2560,"height":1440,"arrangementX":0,"arrangementY":0}]}
         """.utf8)
         let preset = try JSONDecoder().decode(DisplayPreset.self, from: json)
-        XCTAssertNil(preset.headlessOnly)
-        XCTAssertFalse(preset.isHeadlessOnly)
         XCTAssertNil(preset.displays[0].rotation)
         XCTAssertTrue(preset.includesArrangement)
     }

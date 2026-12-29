@@ -71,7 +71,14 @@ final class DDCService: @unchecked Sendable {
 
     /// See docs/ddc-notes.md (AVService pairing) for the matching order.
     private func buildAVServiceMapByProximity() -> (map: [CGDirectDisplayID: IOAVService], ordered: [IOAVService]) {
-        let externalIDs = CGHelpers.onlineDisplays().filter { CGDisplayIsBuiltin($0) == 0 }
+        let externalIDs = CGHelpers.onlineDisplays().filter { id in
+            DDCServiceMatcher.isDDCPhysicalExternal(
+                vendor: CGDisplayVendorNumber(id),
+                model: CGDisplayModelNumber(id),
+                isBuiltin: CGDisplayIsBuiltin(id) != 0,
+                isAirPlay: AirPlayDisplayGuard.isAirPlayDisplay(id)
+            )
+        }
         guard !externalIDs.isEmpty else { return ([:], []) }
 
         let root = IORegistryGetRootEntry(kIOMainPortDefault)
@@ -179,6 +186,12 @@ final class DDCService: @unchecked Sendable {
 
     private func findAVService(for displayID: CGDirectDisplayID) -> IOAVService? {
         if Self.isOff(displayID) { return nil }
+        guard DDCServiceMatcher.isDDCPhysicalExternal(
+            vendor: CGDisplayVendorNumber(displayID),
+            model: CGDisplayModelNumber(displayID),
+            isBuiltin: CGDisplayIsBuiltin(displayID) != 0,
+            isAirPlay: AirPlayDisplayGuard.isAirPlayDisplay(displayID)
+        ) else { return nil }
         avServiceLock.lock()
         if let cached = avServiceCache[displayID] {
             avServiceLock.unlock()

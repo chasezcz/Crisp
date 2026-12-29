@@ -15,8 +15,10 @@ struct DisconnectDisplayRow: View {
     var body: some View {
         let isAirPlay = display.isAirPlayScreen
         let refused = isAirPlay || service.wouldLeaveNoActiveDisplay(display.displayID)
-        // A virtual display is not the "only active display" the line names, so its row hides as before.
-        if service.isSupported, !(refused && VirtualDisplayService.shared.isVirtualDisplay(display.displayID)) {
+        // A virtual display is not the "only active display" the line names; Crisp virtual displays
+        // are switched in Tools > Virtual Displays.
+        let isCrispVirtual = VirtualDisplayService.shared.isVirtualDisplay(display.displayID)
+        if service.isSupported, !isCrispVirtual, !(refused && !isAirPlay) {
             VStack(alignment: .leading, spacing: 0) {
                 HStack {
                     MenuItemIcon(systemName: "rectangle.slash", color: .orange, active: false)
@@ -39,7 +41,7 @@ struct DisconnectDisplayRow: View {
 
                 // Outlives a replug and reboot (PhysicalDisplayToggleService.reconcile); nothing else shows
                 // the state, so say it here.
-                Text(isAirPlay ? "AirPlay displays can't be turned off in Crisp. Use Screen Mirroring to disconnect." as LocalizedStringKey
+                Text(isAirPlay ? "AirPlay displays are managed in Screen Mirroring, not Crisp." as LocalizedStringKey
                      : refused ? "The only active display can't be disconnected." as LocalizedStringKey
                      : "Stays disconnected until you reconnect it here.")
                     .font(.caption)

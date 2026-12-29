@@ -7,6 +7,16 @@ import CoreGraphics
 /// `services` are in IORegistry traversal order; `displays` are externals in
 /// `CGGetOnlineDisplayList` order. Both are order-sensitive: don't sort either.
 enum DDCServiceMatcher {
+    /// Only physical external panels with a real PnP vendor ID and EDID product code have DDC/CI.
+    /// Crisp virtual screens ('EEEE'), placeholders (vendor 0 or 'unkn'/'virt'), and AirPlay targets
+    /// never own an IOAVService channel; pairing them to leftover channels sends writes to a real
+    /// monitor behind another screen.
+    static func isDDCPhysicalExternal(vendor: UInt32, model: UInt32, isBuiltin: Bool, isAirPlay: Bool) -> Bool {
+        guard !isBuiltin, !isAirPlay else { return false }
+        guard vendor != 0, vendor <= 0xFFFF, vendor != 0xEEEE, model <= 0xFFFF else { return false }
+        return true
+    }
+
     struct Identity: Equatable {
         let vendor: UInt32
         let product: UInt32

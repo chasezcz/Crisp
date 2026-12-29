@@ -9,7 +9,7 @@ import os.log
 ///   2. Connect (and create) every display the preset wants ON, with virtual displays
 ///      created directly at their target logical size.
 ///   3. Disconnect every display the preset wants OFF (including ALL physical displays
-///      for a `headlessOnly` preset). Suspend `reconcile` for the whole batch so the
+///      explicitly recorded with `connected: false`). Suspend `reconcile` for the whole batch so the
 ///      remembered-disconnect replayer never turns our just-connected virtual screen off.
 ///   4. Set rotation FIRST (so portrait mode tables exist before mode matching).
 ///   5. Apply logical resolution / HiDPI / refresh rate.
@@ -27,9 +27,14 @@ final class PresetApplyEngine {
         var refusedResolutions: [PresetApplyFailure.Refusal] = []
     }
 
-    func apply(_ preset: DisplayPreset) async -> Result {
+    func apply(_ rawPreset: DisplayPreset) async -> Result {
         var outcome = Result()
         let toggle = PhysicalDisplayToggleService.shared
+        // AirPlay (Screen Mirroring) is never part of a preset's scope: no connection,
+        // mode, layout, brightness, or mirror writes targeting an AirPlay display.
+        _ = AirPlayDisplayGuard.knownAirPlayUUIDs(probingOnline: true)
+        let airPlayIDs = AirPlayDisplayGuard.knownAirPlayUUIDs(probingOnline: false)
+        let preset = rawPreset.sanitized(excludingAirPlay: airPlayIDs)
         disconnectedBeforeApply = Set(toggle.disconnected.map { CrispVirtualDisplayIdentity.canonicalUUID($0.uuid) })
         toggle.presetBatchInProgress = true
         defer { toggle.presetBatchInProgress = false }
@@ -45,37 +50,23 @@ final class PresetApplyEngine {
         var live = await reloadLiveDisplays()
         let airPlayUUIDs = Set(live.filter(\.isAirPlayScreen).map { CrispVirtualDisplayIdentity.canonicalUUID($0.presetUUID) })
         let onlineUUIDs = Set(live.map { CrispVirtualDisplayIdentity.canonicalUUID($0.presetUUID) })
-        let onlinePhysical = Set(live.filter { !VirtualDisplayService.shared.isVirtualDisplay($0.displayID) }
-            .filter { !$0.isAirPlayScreen }
-            .map(\.presetUUID))
         let requiredReconnect: Set<String> = Set(preset.displays.compactMap { entry in
             entry.connected == true && disconnectedBeforeApply.contains(entry.stableDisplayUUID)
                 ? entry.stableDisplayUUID : nil
         })
         let issues = PresetLayoutPlan.connectionIssues(
-            preset: preset, onlineUUIDs: onlineUUIDs, onlinePhysicalUUIDs: onlinePhysical,
+            preset: preset, onlineUUIDs: onlineUUIDs,
             requiredReconnectUUIDs: requiredReconnect, exemptUUIDs: airPlayUUIDs)
+        // A screen wanted ON that never came back online is a real apply failure. A screen
+        // that could not turn off (e.g. last active panel protection) is logged but never
+        // blocks applying the rest of the preset's resolution, layout and color settings.
+        let blockingIssues = issues.filter(\.expectedConnected)
         if !issues.isEmpty {
             Self.log.error("preset connection mismatch: \(issues.map { "\($0.displayUUID)=\(String(describing: $0.expectedConnected))" }.joined(separator: ", "), privacy: .public)")
+        }
+        if !blockingIssues.isEmpty {
             outcome.connectionFailure = true
             return outcome
-        }
-
-        // Record which physical displays belong to a virtual-only session for quit/launch restore.
-        if preset.canEnterHeadlessOnly {
-            for uuid in PhysicalDisplayToggleService.shared.disconnected.map(\.uuid) {
-                toggle.noteVirtualOnlyDisconnect(uuid: uuid)
-            }
-        } else {
-            // A non-headless preset that keeps all physical monitors online ends the session.
-            let stillOff = Set(toggle.disconnected.map(\.uuid))
-            if !stillOff.isEmpty {
-                // Only clear when this preset explicitly turned physical screens back on.
-                let wantsPhysicalOn = preset.displays.contains { entry in
-                    entry.connected == true && !CrispVirtualDisplayIdentity.isCrispVirtualUUID(entry.displayUUID)
-                }
-                if wantsPhysicalOn { toggle.clearVirtualOnlyState() }
-            }
         }
 
         // Apply orientation + mode on non-mirroring displays, then atomic layout.
@@ -84,11 +75,14 @@ final class PresetApplyEngine {
             return entry.stableDisplayUUID
         })
 
+        let excludedIDs = airPlayUUIDs.union(Set(airPlayIDs.map { CrispVirtualDisplayIdentity.canonicalUUID($0) }))
         for entry in preset.displays {
             guard entry.connected != false,
                   !mirroringTargets.contains(entry.stableDisplayUUID),
+                  !excludedIDs.contains(entry.stableDisplayUUID),
                   let display = live.first(where: { entry.matchesDisplay(uuid: $0.presetUUID) }),
-                  display.isOnline else { continue }
+                  display.isOnline,
+                  !display.isAirPlayScreen else { continue }
             if let w = entry.width, let h = entry.height {
                 let ok = await applyMode(entry: entry, width: w, height: h, to: display)
                 if !ok { outcome.refusedResolutions.append(.init(display: display.name, width: w, height: h)) }
@@ -101,12 +95,14 @@ final class PresetApplyEngine {
 
         for entry in preset.displays {
             guard entry.connected != false,
+                  !excludedIDs.contains(entry.stableDisplayUUID),
                   let display = live.first(where: { entry.matchesDisplay(uuid: $0.presetUUID) }),
-                  display.isOnline else { continue }
+                  display.isOnline,
+                  !display.isAirPlayScreen else { continue }
             await applyImageAndColor(entry, to: display)
         }
 
-        await applyMirroring(preset, live: live)
+        await applyMirroring(preset, live: live, excludedIDs: excludedIDs)
         applyNightShift(preset.nightShift)
         return outcome
     }
@@ -119,17 +115,24 @@ final class PresetApplyEngine {
         let displays = DisplayManagerAccessor.shared.displays
         let virtual = VirtualDisplayService.shared
         let inactiveVirtual = virtual.configs.filter { !virtual.isActive($0.id) }.map(\.displayUUID)
-        let physicalOnline = Set(displays.filter { !$0.isBuiltin && !virtual.isVirtualDisplay($0.displayID) }.map(\.presetUUID))
+        let excludedAirPlay = AirPlayDisplayGuard.knownAirPlayUUIDs(probingOnline: false)
         let plan = preset.connectionPlan(
-            online: Set(displays.filter(\.isOnline).map(\.presetUUID)),
+            online: Set(displays.filter { $0.isOnline && !$0.isAirPlayScreen }.map(\.presetUUID)),
             disconnected: Set(PhysicalDisplayToggleService.shared.disconnected.map(\.uuid) + inactiveVirtual),
-            physicalOnline: physicalOnline
+            excluded: excludedAirPlay
         )
         let disconnecting = Set(plan.disconnect)
         for display in displays where display.isOnline {
+            guard !display.isAirPlayScreen else { continue }
             let uuid = CrispVirtualDisplayIdentity.canonicalUUID(display.presetUUID)
             let srcID = CGDisplayMirrorsDisplay(display.displayID)
+            // Never unmirror an AirPlay target or break its mirror link through another display.
+            if let sourceID = MirrorService.shared.mirrorSource(for: display.displayID),
+               AirPlayDisplayGuard.isAirPlayDisplay(sourceID) {
+                continue
+            }
             let source = srcID == kCGNullDirectDisplay ? nil : DisplayInfo.presetUUIDStatic(for: srcID)
+            if let source, AirPlayDisplayGuard.isAirPlayPresetUUID(source) { continue }
             let entry = preset.displays.first { $0.matchesDisplay(uuid: uuid) }
             let desired = entry?.stableMirrorSourceUUID
             if source != nil,
@@ -139,27 +142,20 @@ final class PresetApplyEngine {
                 _ = await MirrorService.shared.disableMirror(displayID: display.displayID)
             }
         }
-        await breakExtraHeadlessMirrors(preset)
-    }
-
-    private func breakExtraHeadlessMirrors(_ preset: DisplayPreset) async {
-        guard preset.canEnterHeadlessOnly else { return }
-        for display in DisplayManagerAccessor.shared.displays where display.isOnline {
-            if CGDisplayMirrorsDisplay(display.displayID) != kCGNullDirectDisplay {
-                _ = await MirrorService.shared.disableMirror(displayID: display.displayID)
-            }
-        }
     }
 
     private func connectWanted(_ preset: DisplayPreset, outcome: inout Result) async -> Bool {
         let virtual = VirtualDisplayService.shared
         let displays = DisplayManagerAccessor.shared.displays
         let onlineVirtualIDs = Set(virtual.configs.filter { virtual.isActive($0.id) }.map(\.displayUUID))
-        let airPlayUUIDs = Set(displays.filter(\.isAirPlayScreen).map(\.presetUUID))
-        let physicalOnline = Set(displays.filter { !virtual.isVirtualDisplay($0.displayID) }.map(\.presetUUID))
+        let excludedSet = Set(AirPlayDisplayGuard.knownAirPlayUUIDs(probingOnline: true).map {
+            CrispVirtualDisplayIdentity.canonicalUUID($0)
+        })
+        let onlineIdentityUUIDs = Set(displays.filter(\.isOnline).map { CrispVirtualDisplayIdentity.canonicalUUID($0.presetUUID) })
 
         for entry in preset.displays where entry.connected == true {
-            if airPlayUUIDs.contains(where: { entry.matchesDisplay(uuid: $0) }) { continue }
+            if excludedSet.contains(entry.stableDisplayUUID)
+                || AirPlayDisplayGuard.isAirPlayPresetUUID(entry.displayUUID) { continue }
             // Already connected virtual config: make sure it runs at the preset's requested mode.
             if let config = virtual.configs.first(where: { entry.matchesDisplay(uuid: $0.displayUUID) }) {
                 let key = config.displayUUID
@@ -184,8 +180,14 @@ final class PresetApplyEngine {
                 }
                 continue
             }
-            guard !physicalOnline.contains(entry.stableDisplayUUID),
+            guard !onlineIdentityUUIDs.contains(entry.stableDisplayUUID),
                   !displays.contains(where: { entry.matchesDisplay(uuid: $0.presetUUID) && $0.isOnline }) else { continue }
+            // Only Crisp's physical-disconnect records can be reconnected by Crisp. A display that
+            // is simply not attached (or is a foreign remote/virtual screen) is skipped, never forced.
+            guard PhysicalDisplayToggleService.shared.isDisconnected(uuid: entry.stableDisplayUUID)
+                    || PhysicalDisplayToggleService.shared.disconnected.contains(where: {
+                        $0.uuid.caseInsensitiveCompare(entry.displayUUID) == .orderedSame
+                    }) else { continue }
             _ = await InputSwitchService.shared.reconnect(uuid: entry.stableDisplayUUID)
         }
 
@@ -193,7 +195,9 @@ final class PresetApplyEngine {
         // preset wants ON is actually back in CGGetOnlineDisplayList before we turn other screens off.
         let wantedPhysical = preset.displays
             .filter { $0.connected == true && !CrispVirtualDisplayIdentity.isCrispVirtualUUID($0.stableDisplayUUID) }
-            .filter { entry in !airPlayUUIDs.contains(where: { entry.matchesDisplay(uuid: $0) }) }
+            .filter { !excludedSet.contains($0.stableDisplayUUID) }
+            .filter { !AirPlayDisplayGuard.isAirPlayPresetUUID($0.displayUUID) }
+            .filter { PhysicalDisplayToggleService.shared.isDisconnected(uuid: $0.displayUUID) }
             .map(\.stableDisplayUUID)
         if !wantedPhysical.isEmpty {
             for _ in 0..<60 {
@@ -217,65 +221,54 @@ final class PresetApplyEngine {
         let toggle = PhysicalDisplayToggleService.shared
         let inactiveVirtual = virtual.configs.filter { !virtual.isActive($0.id) }.map(\.displayUUID)
         let displays = DisplayManagerAccessor.shared.displays
-        let airPlayUUIDs = AirPlayDisplayGuard.onlineAirPlayUUIDs()
-        let physicalOnline = Set(displays.filter { !virtual.isVirtualDisplay($0.displayID) && !$0.isAirPlayScreen }
-            .map(\.presetUUID))
+        let excludedAirPlay = Set(AirPlayDisplayGuard.knownAirPlayUUIDs(probingOnline: true).map {
+            CrispVirtualDisplayIdentity.canonicalUUID($0)
+        })
         let plan = preset.connectionPlan(
-            online: Set(displays.filter(\.isOnline).map(\.presetUUID)),
+            online: Set(displays.filter { $0.isOnline && !$0.isAirPlayScreen }.map(\.presetUUID)),
             disconnected: Set(toggle.disconnected.map(\.uuid) + inactiveVirtual),
-            physicalOnline: physicalOnline,
-            neverDisconnect: airPlayUUIDs
+            excluded: excludedAirPlay
         )
 
-        var toDisconnect = plan.disconnect
-        if preset.canEnterHeadlessOnly {
-            for display in displays where display.isOnline && !virtual.isVirtualDisplay(display.displayID) && !display.isAirPlayScreen {
-                if !toDisconnect.contains(display.presetUUID) { toDisconnect.append(display.presetUUID) }
+        let toDisconnect = plan.disconnect.filter { uuid in
+            !excludedAirPlay.contains(uuid) && !AirPlayDisplayGuard.isAirPlayPresetUUID(uuid)
+        }
+
+        // Physical displays first (target virtual screens are already online, so last-screen guards pass),
+        // then surplus Crisp virtual displays (so turning off a virtual never races a physical reconnect).
+        let physicalToDisconnect = toDisconnect.compactMap { uuid -> DisplayInfo? in
+            displays.first { d in
+                CrispVirtualDisplayIdentity.canonicalUUID(d.presetUUID) == uuid
+                    && d.isOnline && !d.isAirPlayScreen && !virtual.isVirtualDisplay(d.displayID)
+            }
+        }
+        for display in physicalToDisconnect {
+            let result = await toggle.disconnect(display, fromPreset: true, deferStateRestore: true)
+            if case .failure(.timedOut) = result {
+                // Timeout can still land; post-apply enumeration decides honestly.
+            } else if case .failure = result {
+                Self.log.error("preset disconnect refused for \(display.presetUUID, privacy: .public)")
             }
         }
 
-        // Virtual displays marked off first (virtual.setActive(false) allows off as long as any display is lit),
-        // then physical disconnects (protected by live virtual screens already online).
         for uuid in toDisconnect {
-            if let config = virtualConfigsByUUID()[uuid] {
-                if virtual.isActive(config.id) {
-                    if !(await virtual.setActive(false, configID: config.id)) {
-                        // Re-check: it may have gone offline without our handle.
-                        if displays.contains(where: { $0.isOnline && $0.presetUUID == uuid }) {
-                            outcome.connectionFailure = true
-                        }
-                    }
-                }
-                continue
-            }
-            guard let display = displays.first(where: { $0.presetUUID == uuid && $0.isOnline }) else { continue }
-            // Skip if already disconnected via SLS (not in online list).
-            let knownUUID = display.presetUUID
-            let result = await toggle.disconnect(display, fromPreset: true, deferStateRestore: true)
-            if case .success = result {
-                if preset.canEnterHeadlessOnly {
-                    toggle.noteVirtualOnlyDisconnect(uuid: knownUUID)
-                }
-            } else if case .failure(.timedOut) = result {
-                // Timeout can still land; post-apply enumeration decides honestly.
-                if preset.canEnterHeadlessOnly {
-                    toggle.noteVirtualOnlyDisconnect(uuid: knownUUID)
-                }
-            } else {
-                Self.log.error("preset disconnect refused for \(uuid, privacy: .public)")
-                outcome.connectionFailure = true
+            guard let config = virtualConfigsByUUID()[uuid]
+                ?? virtual.configs.first(where: { CrispVirtualDisplayIdentity.canonicalUUID($0.displayUUID) == uuid })
+            else { continue }
+            if virtual.isActive(config.id) || virtual.displayID(of: config.id).map({ CGDisplayIsOnline($0) != 0 }) == true {
+                _ = await virtual.setActive(false, configID: config.id)
             }
         }
 
         // Wait for async topology to settle (off flags removed, reconnects online).
         for _ in 0..<30 {
-            let onlineNow = Set(CGHelpers.onlineDisplays().map { DisplayInfo.presetUUIDStatic(for: $0) })
-            let allDisconnectedOff = plan.disconnect.allSatisfy { !onlineNow.contains($0) }
-            let headlessAllPhysicalOff = !preset.canEnterHeadlessOnly
-                || CGHelpers.onlineDisplays().allSatisfy {
-                    VirtualDisplayService.shared.isVirtualDisplay($0) || AirPlayDisplayGuard.isAirPlayDisplay($0)
-                }
-            if allDisconnectedOff, headlessAllPhysicalOff { break }
+            let onlineNow = Set(CGHelpers.onlineDisplays().map {
+                CrispVirtualDisplayIdentity.canonicalUUID(DisplayInfo.presetUUIDStatic(for: $0))
+            })
+            let allDisconnectedOff = toDisconnect.allSatisfy { uuid in
+                !onlineNow.contains(CrispVirtualDisplayIdentity.canonicalUUID(uuid))
+            }
+            if allDisconnectedOff { break }
             try? await Task.sleep(nanoseconds: 150_000_000)
         }
         toggle.displayManager?.refreshDisplays()
@@ -389,7 +382,8 @@ final class PresetApplyEngine {
         for entry in preset.displays {
             guard entry.connected != false, !mirroringTargets.contains(entry.stableDisplayUUID),
                   let x = entry.arrangementX, let y = entry.arrangementY else { continue }
-            guard let display = live.first(where: { entry.matchesDisplay(uuid: $0.presetUUID) }), display.isOnline else { continue }
+            guard let display = live.first(where: { entry.matchesDisplay(uuid: $0.presetUUID) }),
+                  display.isOnline, !display.isAirPlayScreen else { continue }
             let size = CGDisplayBounds(display.displayID).size
             let w = max(Int(size.width), 1), h = max(Int(size.height), 1)
             let isMain = entry.arrangementX == 0 && entry.arrangementY == 0 && (anchorFromPreset == nil)
@@ -445,29 +439,50 @@ final class PresetApplyEngine {
         }
     }
 
-    private func applyMirroring(_ preset: DisplayPreset, live: [DisplayInfo]) async {
-        let onlineUUIDs = Set(live.map(\.presetUUID))
-        let plan = preset.mirrorPlan(online: onlineUUIDs, currentMirrors: currentHardwareMirrors(in: live))
+    private func applyMirroring(_ preset: DisplayPreset, live: [DisplayInfo], excludedIDs: Set<String>) async {
+        let onlineUUIDs = Set(live.map { CrispVirtualDisplayIdentity.canonicalUUID($0.presetUUID) })
+        let excluded = excludedIDs.union(Set(airPlayExcludedUUIDs(in: live)))
+        let plan = preset.mirrorPlan(
+            online: onlineUUIDs,
+            currentMirrors: currentHardwareMirrors(in: live),
+            excluded: excluded
+        )
         let byUUID = Dictionary(live.map { ($0.presetUUID, $0) }, uniquingKeysWith: { first, _ in first })
         for uuid in plan.unmirror {
-            if let display = byUUID[uuid], await MirrorService.shared.disableMirror(displayID: display.displayID) {
+            if let display = byUUID.first(where: { $0.key == uuid || CrispVirtualDisplayIdentity.canonicalUUID($0.key) == uuid })?.value,
+               !display.isAirPlayScreen,
+               await MirrorService.shared.disableMirror(displayID: display.displayID) {
                 display.currentDisplayMode = DisplayMode.currentMode(for: display.displayID)
             }
         }
         for link in plan.mirror {
-            if let target = byUUID[link.targetUUID], let source = byUUID[link.sourceUUID],
+            if let target = byUUID.values.first(where: { CrispVirtualDisplayIdentity.canonicalUUID($0.presetUUID) == link.targetUUID }),
+               let source = byUUID.values.first(where: { CrispVirtualDisplayIdentity.canonicalUUID($0.presetUUID) == link.sourceUUID }),
+               !target.isAirPlayScreen, !source.isAirPlayScreen,
                await MirrorService.shared.enableMirror(source: source.displayID, target: target.displayID) {
                 target.currentDisplayMode = DisplayMode.currentMode(for: target.displayID)
             }
         }
     }
 
+    private func airPlayExcludedUUIDs(in displays: [DisplayInfo]) -> [String] {
+        var result = AirPlayDisplayGuard.knownAirPlayUUIDs(probingOnline: false).map {
+            CrispVirtualDisplayIdentity.canonicalUUID($0)
+        }
+        for d in displays where d.isAirPlayScreen {
+            result.append(CrispVirtualDisplayIdentity.canonicalUUID(d.presetUUID))
+        }
+        return result
+    }
+
     private func currentHardwareMirrors(in displays: [DisplayInfo]) -> [String: String] {
         var result: [String: String] = [:]
         for display in displays where display.isOnline {
+            if display.isAirPlayScreen { continue }
             if MirroredModeService.shared.isActive(for: display.displayID) { continue }
             guard let sourceID = MirrorService.shared.mirrorSource(for: display.displayID),
-                  let source = displays.first(where: { $0.displayID == sourceID }) else { continue }
+                  let source = displays.first(where: { $0.displayID == sourceID }),
+                  !source.isAirPlayScreen else { continue }
             let targetUUID = CrispVirtualDisplayIdentity.canonicalUUID(display.presetUUID)
             let sourceUUID = CrispVirtualDisplayIdentity.canonicalUUID(source.presetUUID)
             result[targetUUID] = sourceUUID

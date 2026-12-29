@@ -459,18 +459,18 @@
         }
       }
     },
-    "AirPlay displays can't be turned off in Crisp. Use Screen Mirroring to disconnect.": {
+    "AirPlay displays are managed in Screen Mirroring, not Crisp.": {
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "Crisp 不允许关闭隔空投屏（AirPlay）屏幕，请在「屏幕镜像」中手动操作。"
+            "value": "AirPlay 屏幕由系统「屏幕镜像」管理，Crisp 不会改动它。"
           }
         },
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "Crisp 不允許關閉 AirPlay（螢幕鏡像）螢幕，請在「螢幕鏡像」中手動操作。"
+            "value": "AirPlay 螢幕由系統「螢幕鏡像」管理，Crisp 不會改動它。"
           }
         }
       }
@@ -3021,28 +3021,6 @@
         }
       }
     },
-    "Laptop Mode (All Physical Displays Off)": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Laptop Mode (All Physical Displays Off)"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "笔记本专用（关闭所有物理显示器）"
-          }
-        },
-        "zh-Hant": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "筆記本專用（關閉所有實體顯示器）"
-          }
-        }
-      }
-    },
     "Larger Text": {
       "localizations": {
         "zh-Hans": {
@@ -3651,28 +3629,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "開"
-          }
-        }
-      }
-    },
-    "Only keeps virtual displays on; restores physical screens on quit or Ctrl-Opt-Cmd shortcuts": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Only keeps virtual displays on; restores physical screens on quit or Ctrl-Opt-Cmd shortcuts"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "仅保留虚拟显示器开启；退出 Crisp 或按下快捷键可恢复物理显示器。"
-          }
-        },
-        "zh-Hant": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "僅保留虛擬顯示器開啟；結束 Crisp 或按下快速鍵可恢復實體顯示器。"
           }
         }
       }

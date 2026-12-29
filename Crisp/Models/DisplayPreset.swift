@@ -69,17 +69,9 @@ struct DisplayPreset: Codable, Identifiable {
     var icon: String              // SF Symbol name
     var colorName: String? = nil  // chip color key; nil = default
     var displays: [DisplayPresetEntry]
-    /// Old presets decode as nil (#61).
-    var shortcut: KeyboardShortcut? = nil
     /// Night Shift on or off (#370). One setting for the whole Mac, so stored once per preset.
     /// nil = not included (every preset saved before #370).
     var nightShift: Bool? = nil
-    /// "Laptop / Remote-only" preset: applying it disconnects EVERY physical display
-    /// and leaves only the Crisp virtual displays explicitly marked connected in this preset.
-    /// nil/false keeps standard per-entry connection planning.
-    var headlessOnly: Bool? = nil
-
-    var isHeadlessOnly: Bool { headlessOnly == true }
 
     var includesResolution: Bool { displays.contains { $0.width != nil } }
     var includesBrightness: Bool { displays.contains { $0.brightness != nil } }
@@ -145,38 +137,18 @@ struct PresetConnectionPlan: Equatable {
 }
 
 extension DisplayPreset {
-    /// True only when a `headlessOnly` preset keeps at least one Crisp virtual display on.
-    /// Without a virtual target, disconnecting every physical screen would be unsafe, so
-    /// headless physical-off is suppressed and standard per-entry rules apply.
-    var canEnterHeadlessOnly: Bool {
-        isHeadlessOnly && displays.contains { entry in
-            entry.connected == true && CrispVirtualDisplayIdentity.isCrispVirtualUUID(entry.stableDisplayUUID)
-        }
-    }
-
     func connectionPlan(online: Set<String>, disconnected: Set<String>,
-                        physicalOnline: Set<String> = [],
-                        neverDisconnect: Set<String> = []) -> PresetConnectionPlan {
+                        excluded: Set<String> = []) -> PresetConnectionPlan {
         var plan = PresetConnectionPlan()
         let online = Set(online.map(CrispVirtualDisplayIdentity.canonicalUUID))
         let disconnected = Set(disconnected.map(CrispVirtualDisplayIdentity.canonicalUUID))
-        let physical = Set(physicalOnline.map(CrispVirtualDisplayIdentity.canonicalUUID))
-        let excluded = Set(neverDisconnect.map(CrispVirtualDisplayIdentity.canonicalUUID))
+        let excluded = Set(excluded.map(CrispVirtualDisplayIdentity.canonicalUUID))
         for entry in displays {
             guard !excluded.contains(entry.stableDisplayUUID) else { continue }
             if entry.connected == true, disconnected.contains(entry.stableDisplayUUID) {
                 plan.reconnect.append(entry.stableDisplayUUID)
             } else if entry.connected == false, online.contains(entry.stableDisplayUUID) {
                 plan.disconnect.append(entry.stableDisplayUUID)
-            }
-        }
-        if canEnterHeadlessOnly {
-            // A Laptop/Remote-only preset disconnects EVERY online physical display,
-            // even one not listed in preset.displays, only when a Crisp virtual screen
-            // is explicitly marked connected to hold the session.
-            for uuid in physical where online.contains(uuid) && !plan.disconnect.contains(uuid) {
-                guard !excluded.contains(uuid) else { continue }
-                plan.disconnect.append(uuid)
             }
         }
         return plan
@@ -197,17 +169,22 @@ struct PresetMirrorPlan: Equatable {
 
 extension DisplayPreset {
     /// `online`: lit displays' canonical UUIDs; `currentMirrors`: each mirrored display's UUID to
-    /// its master's.
-    func mirrorPlan(online: Set<String>, currentMirrors: [String: String]) -> PresetMirrorPlan {
+    /// its master's. `excluded` (AirPlay screens) is never mirrored, unmirrored or used as a source.
+    func mirrorPlan(online: Set<String>, currentMirrors: [String: String],
+                    excluded: Set<String> = []) -> PresetMirrorPlan {
         var plan = PresetMirrorPlan()
         let online = Set(online.map(CrispVirtualDisplayIdentity.canonicalUUID))
+        let excluded = Set(excluded.map(CrispVirtualDisplayIdentity.canonicalUUID))
         var normalizedMirrors: [String: String] = [:]
         for (target, source) in currentMirrors {
-            normalizedMirrors[CrispVirtualDisplayIdentity.canonicalUUID(target)] =
-                CrispVirtualDisplayIdentity.canonicalUUID(source)
+            let t = CrispVirtualDisplayIdentity.canonicalUUID(target)
+            let s = CrispVirtualDisplayIdentity.canonicalUUID(source)
+            guard !excluded.contains(t) else { continue }
+            normalizedMirrors[t] = s
         }
         for entry in displays {
-            guard entry.connected != false,
+            guard !excluded.contains(entry.stableDisplayUUID),
+                  entry.connected != false,
                   let desired = entry.stableMirrorSourceUUID,
                   online.contains(entry.stableDisplayUUID) else { continue }
             let target = entry.stableDisplayUUID
@@ -216,7 +193,7 @@ extension DisplayPreset {
                 if current != nil {
                     plan.unmirror.append(target)
                 }
-            } else if desired != target, online.contains(desired) {
+            } else if desired != target, online.contains(desired), !excluded.contains(desired) {
                 if current != desired {
                     if current != nil {
                         plan.unmirror.append(target)
@@ -271,5 +248,22 @@ extension DisplayPreset {
     static func updatedEntries(old: [DisplayPresetEntry], captured: [DisplayPresetEntry]) -> [DisplayPresetEntry] {
         let capturedUUIDs = Set(captured.map(\.stableDisplayUUID))
         return captured + old.filter { !capturedUUIDs.contains($0.stableDisplayUUID) }
+    }
+
+    /// Drops AirPlay entries and any mirror source pointing at an AirPlay screen. AirPlay
+    /// connection and layout belong to macOS Screen Mirroring, never to a preset.
+    func sanitized(excludingAirPlay airPlayUUIDs: Set<String>) -> DisplayPreset {
+        guard !airPlayUUIDs.isEmpty else { return self }
+        let excluded = Set(airPlayUUIDs.map(CrispVirtualDisplayIdentity.canonicalUUID))
+        var copy = self
+        copy.displays = displays.compactMap { entry in
+            guard !excluded.contains(entry.stableDisplayUUID) else { return nil }
+            var e = entry
+            if let src = e.stableMirrorSourceUUID, excluded.contains(src) {
+                e.mirrorSourceUUID = nil
+            }
+            return e
+        }
+        return copy
     }
 }

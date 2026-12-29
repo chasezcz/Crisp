@@ -174,16 +174,8 @@ final class SettingsService: ObservableObject, @unchecked Sendable {
     }
 
     func assignStaticShortcut(_ shortcut: KeyboardShortcut?, to action: ShortcutSettings.Action) {
-        let presets = PresetService.shared
-        if shortcutSettings.assign(shortcut, to: action, presets: &presets.presets) {
-            presets.savePresets()
-        } else {
-            HotkeyService.shared.syncRegistrations()
-        }
-    }
-
-    func assignPresetShortcut(_ shortcut: KeyboardShortcut?, forPresetID id: UUID, presets: inout [DisplayPreset]) -> Bool {
-        shortcutSettings.assign(shortcut, toPresetID: id, presets: &presets)
+        shortcutSettings.assign(shortcut, to: action)
+        HotkeyService.shared.syncRegistrations()
     }
 
     // MARK: - Per-Display Settings

@@ -22,33 +22,11 @@ struct ShortcutSettings {
 
     subscript(action: Action) -> KeyboardShortcut? { shortcuts[action] }
 
-    /// Last assignment wins across static actions and presets. Returns whether presets changed,
-    /// so the caller saves them before rebuilding registrations.
-    mutating func assign(_ shortcut: KeyboardShortcut?, to action: Action, presets: inout [DisplayPreset]) -> Bool {
-        var changedPresets = false
+    mutating func assign(_ shortcut: KeyboardShortcut?, to action: Action) {
         if let shortcut {
             clearStaticConflicts(with: shortcut)
-            for index in presets.indices where presets[index].shortcut?.sameKeys(as: shortcut) == true {
-                presets[index].shortcut = nil
-                changedPresets = true
-            }
         }
         store(shortcut, for: action)
-        return changedPresets
-    }
-
-    /// False for a deleted preset, without taking its combo from anyone.
-    mutating func assign(_ shortcut: KeyboardShortcut?, toPresetID id: UUID, presets: inout [DisplayPreset]) -> Bool {
-        guard let index = presets.firstIndex(where: { $0.id == id }) else { return false }
-        if let shortcut {
-            clearStaticConflicts(with: shortcut)
-            for other in presets.indices where presets[other].id != id
-                && presets[other].shortcut?.sameKeys(as: shortcut) == true {
-                presets[other].shortcut = nil
-            }
-        }
-        presets[index].shortcut = shortcut
-        return true
     }
 
     private mutating func clearStaticConflicts(with shortcut: KeyboardShortcut) {

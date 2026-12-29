@@ -92,15 +92,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             }
         }
 
-        // Global shortcuts (presets + Toggle HiDPI, #61); Carbon hotkeys need no Accessibility grant.
+        // Global shortcuts (brightness, volume, Toggle HiDPI, built-in panel); Carbon hotkeys need no
+        // Accessibility grant. Presets have no built-in hotkeys; use Shortcuts or crispctl for automation.
         HotkeyService.shared.syncRegistrations()
-
-        // Virtual-only sessions never survive a Crisp relaunch: if a previous run was killed
-        // mid-session (or its teardown hit a window) with physical monitors disabled, bring
-        // them back first. Normal quit already restores them synchronously.
-        Task { @MainActor in
-            await PhysicalDisplayToggleService.shared.restoreVirtualOnlySessionAtLaunchIfNeeded()
-        }
 
         // Touch the singleton so auto-brightness polling starts at launch; otherwise
         // it only starts the first time the menu panel is opened (its only other ref).
@@ -228,8 +222,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         for obs in wakeObservers {
             NSWorkspace.shared.notificationCenter.removeObserver(obs)
         }
-        // Before destroying virtual screens, put back any physical monitors that were
-        // turned off for a virtual-only session and clear their persisted disconnect records.
+        // Before destroying virtual screens, light physical monitors that Crisp had disabled and
+        // clear their disconnect records, so quitting a virtual-only scene never leaves the Mac dark.
         PhysicalDisplayToggleService.shared.restoreVirtualOnlyPhysicalDisplaysSynchronously()
         BrightnessKeyService.shared.stop()
         BrightnessBoostService.shared.prepareForTermination()

@@ -12,7 +12,6 @@ final class HotkeyService {
     private static let log = Logger(subsystem: "com.crisp.app", category: "hotkey")
 
     private enum Target {
-        case preset(UUID)
         case hidpiToggle
         case builtinDisplayToggle
         case brightness(up: Bool)
@@ -48,17 +47,13 @@ final class HotkeyService {
         syncRegistrations()
     }
 
-    /// Rebuilds every registration from current state. Idempotent; called from launch,
-    /// PresetService.savePresets() and the recorder.
+    /// Rebuilds every registration from current state. Idempotent; called from launch and the recorder.
     func syncRegistrations() {
         for reg in registrations.values { UnregisterEventHotKey(reg.ref) }
         registrations = [:]
         guard suspensions == 0 else {
             Self.log.info("synced: suspended (\(self.suspensions) recorder(s)), nothing registered")
             return
-        }
-        for preset in PresetService.shared.presets {
-            if let shortcut = preset.shortcut { register(shortcut, for: .preset(preset.id)) }
         }
         if let shortcut = SettingsService.shared.shortcut(for: .hidpi) {
             register(shortcut, for: .hidpiToggle)
@@ -134,11 +129,6 @@ final class HotkeyService {
     private func fire(id: UInt32) {
         Self.log.info("hotkey press: id \(id), known=\(self.registrations[id] != nil)")
         switch registrations[id]?.target {
-        case .preset(let presetID):
-            guard let preset = PresetService.shared.presets.first(where: { $0.id == presetID }),
-                  !PresetService.shared.isApplying
-            else { return }
-            Task { await PresetService.shared.applyPreset(preset) }
         case .hidpiToggle:
             toggleHiDPIUnderCursor()
         case .builtinDisplayToggle:
@@ -156,7 +146,7 @@ final class HotkeyService {
         }
     }
 
-    /// Only brightness and volume shortcuts repeat; a preset shortcut released while one is held must not
+    /// Only brightness and volume shortcuts repeat; another hotkey released while one is held must not
     /// cut it short.
     private func releaseHeld(id: UInt32) {
         switch registrations[id]?.target {

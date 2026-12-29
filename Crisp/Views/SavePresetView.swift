@@ -74,11 +74,8 @@ struct SavePresetForm: View {
     @State private var includeConnection: Bool = false
     @State private var includeColor: Bool = false
     @State private var includeNightShift: Bool = false
-    @State private var headlessOnly: Bool = false
     /// Edit mode only: when on, Save re-captures current values.
     @State private var recaptureValues: Bool = false
-    /// Global shortcut (#61), held until Save like name and icon; also works in the New Preset form.
-    @State private var recordedShortcut: KeyboardShortcut? = nil
     @State private var showIdentityPicker: Bool = false
     @State private var isSaving: Bool = false
     @State private var saveError: String?
@@ -102,13 +99,11 @@ struct SavePresetForm: View {
         _includeHDR = State(initialValue: editing?.includesHDR ?? false)
         _includeColor = State(initialValue: editing?.includesColor ?? false)
         _includeNightShift = State(initialValue: editing?.includes(.nightShift) ?? false)
-        _headlessOnly = State(initialValue: editing?.isHeadlessOnly ?? false)
         _includeConnection = State(initialValue: editing?.includesConnection
                                    ?? (!PhysicalDisplayToggleService.shared.disconnected.isEmpty
                                        || VirtualDisplayService.shared.configs.contains {
                                            !VirtualDisplayService.shared.isActive($0.id)
                                        }))
-        _recordedShortcut = State(initialValue: editing?.shortcut)
     }
 
     private var nothingSelected: Bool {
@@ -140,11 +135,6 @@ struct SavePresetForm: View {
         }
         guard !names.isEmpty else { return String(localized: "All displays on") }
         return String(localized: "\(names.formatted(.list(type: .and))) off")
-    }
-
-    private var headlessDetail: String? {
-        guard headlessOnly else { return nil }
-        return String(localized: "Only keeps virtual displays on; restores physical screens on quit or Ctrl-Opt-Cmd shortcuts")
     }
 
     private var selectedSwatch: Color {
@@ -273,12 +263,6 @@ struct SavePresetForm: View {
                 }
                 CaptureToggleRow(icon: "power", color: .green,
                                  label: "Connection", detail: connectionDetail, isOn: $includeConnection)
-                CaptureToggleRow(icon: "laptopcomputer", color: .teal,
-                                 label: "Laptop Mode (All Physical Displays Off)", detail: headlessDetail,
-                                 isOn: Binding(get: { headlessOnly }, set: { on in
-                                     headlessOnly = on
-                                     if on { includeConnection = true }
-                                 }))
                 CaptureToggleRow(icon: "slider.horizontal.3", color: .teal,
                                  label: "Image Adjustment", isOn: $includeImageAdjustment)
                 CaptureToggleRow(icon: "paintpalette.fill", color: .pink,
@@ -293,9 +277,6 @@ struct SavePresetForm: View {
                                      isOn: $includeNightShift)
                 }
             }
-
-            ShortcutRecorderRow(label: "Shortcut", shortcut: $recordedShortcut)
-                .padding(.horizontal, -12)  // recorder row pads itself; cancel the form's inset
 
             // Edit mode only; new presets always capture fresh values.
             if editing != nil {
@@ -357,9 +338,6 @@ struct SavePresetForm: View {
         let name = presetName.trimmingCharacters(in: .whitespaces)
         guard !name.isEmpty, !nothingSelected else { return }
 
-        // Stop recording first: commitShortcut re-syncs hotkeys, a no-op while suspended.
-        NotificationCenter.default.post(name: .crispStopShortcutRecording, object: nil)
-
         isSaving = true
         saveError = nil
 
@@ -371,17 +349,15 @@ struct SavePresetForm: View {
                                (.arrangement, includeArrangement),
                                (.imageAdjustment, includeImageAdjustment),
                                (.hdr, includeHDR),
-                               (.connection, includeConnection || headlessOnly),
+                               (.connection, includeConnection),
                                (.color, includeColor),
-                               (.nightShift, includeNightShift)].filter(\.1).map(\.0)),
-                headlessOnly: headlessOnly
+                               (.nightShift, includeNightShift)].filter(\.1).map(\.0))
             )
             if recaptureValues {
                 PresetService.shared.updatePreset(id: editing.id)
             }
-            PresetService.shared.commitShortcut(recordedShortcut, forPresetID: editing.id)
         } else {
-            var preset = PresetService.shared.captureCurrentState(
+            let preset = PresetService.shared.captureCurrentState(
                 name: name, icon: selectedIcon,
                 includeResolution: includeResolution,
                 includeBrightness: includeBrightness,
@@ -390,12 +366,11 @@ struct SavePresetForm: View {
                 includeHDR: includeHDR,
                 includeConnection: includeConnection,
                 includeColor: includeColor,
-                includeNightShift: includeNightShift,
-                headlessOnly: headlessOnly
+                includeNightShift: includeNightShift
             )
-            preset.colorName = selectedColor
-            PresetService.shared.addPreset(preset)
-            PresetService.shared.commitShortcut(recordedShortcut, forPresetID: preset.id)
+            var colored = preset
+            colored.colorName = selectedColor
+            PresetService.shared.addPreset(colored)
         }
 
         isSaving = false

@@ -30,52 +30,19 @@ final class ShortcutSettingsTests: XCTestCase {
         for action in keys.keys { XCTAssertEqual(settings[action], existing, "\(action)") }
     }
 
-    /// A static shortcut takes its keys from every other holder, and the removal is saved.
-    func testStaticAssignmentTakesTheKeysFromOtherHolders() throws {
+    /// Static shortcuts only take keys from other static actions, and the removal is saved.
+    func testStaticAssignmentClearsOtherStaticActions() throws {
         let defaults = try isolatedDefaults()
         var settings = ShortcutSettings(defaults: defaults)
         let keys = try shortcut()
         let other = try shortcut(keyCode: 18, label: "1")
-        var presets = (0..<2).map { DisplayPreset(name: "Preset \($0)", icon: "display", displays: []) }
-        presets[0].shortcut = keys
-        presets[1].shortcut = other
-        _ = settings.assign(keys, to: .mute, presets: &presets)
+        settings.assign(keys, to: .mute)
+        settings.assign(other, to: .volumeUp)
 
-        XCTAssertFalse(settings.assign(try shortcut(label: "И"), to: .builtinDisplay, presets: &presets))
+        settings.assign(try shortcut(label: "И"), to: .builtinDisplay)
 
         XCTAssertNil(ShortcutSettings(defaults: defaults)[.mute])
         XCTAssertNotNil(ShortcutSettings(defaults: defaults)[.builtinDisplay])
-        XCTAssertEqual(presets[1].shortcut, other)
-    }
-
-    /// A preset takes its keys from every static shortcut, not only Toggle HiDPI, and
-    /// from other presets: macOS refuses a second registration of the same keys.
-    func testPresetAssignmentClearsEveryOtherHolder() throws {
-        let defaults = try isolatedDefaults()
-        let keys = try shortcut()
-        for action in ShortcutSettings.Action.allCases {
-            defaults.set(try JSONEncoder().encode(keys), forKey: action.defaultsKey)
-        }
-        var settings = ShortcutSettings(defaults: defaults)
-        var presets = [DisplayPreset(name: "Old", icon: "display", displays: []),
-                       DisplayPreset(name: "New", icon: "display", displays: [])]
-        presets[0].shortcut = keys
-
-        XCTAssertTrue(settings.assign(keys, toPresetID: presets[1].id, presets: &presets))
-
-        for action in ShortcutSettings.Action.allCases { XCTAssertNil(settings[action], "\(action)") }
-        XCTAssertNil(presets[0].shortcut)
-        XCTAssertEqual(presets[1].shortcut, keys)
-    }
-
-    func testDeletedPresetTakesNothing() throws {
-        var settings = ShortcutSettings(defaults: try isolatedDefaults())
-        let keys = try shortcut()
-        var presets: [DisplayPreset] = []
-        _ = settings.assign(keys, to: .builtinDisplay, presets: &presets)
-
-        XCTAssertFalse(settings.assign(keys, toPresetID: UUID(), presets: &presets))
-
-        XCTAssertEqual(settings[.builtinDisplay], keys)
+        XCTAssertEqual(ShortcutSettings(defaults: defaults)[.volumeUp], other)
     }
 }

@@ -48,7 +48,14 @@ final class PresetService: ObservableObject, @unchecked Sendable {
         guard let data = SettingsService.shared.data(filename: filename) else { return }
         lastLoadedFileModification = modificationDate()
         let decoded = DisplayPreset.decodeList(data)
-        presets = decoded?.presets ?? []
+        let knownAirPlay = AirPlayDisplayGuard.knownAirPlayUUIDs(probingOnline: true)
+        let loaded = decoded?.presets ?? []
+        presets = loaded.map { $0.sanitized(excludingAirPlay: knownAirPlay) }
+        if presets.map({ $0.displays.map(\.stableDisplayUUID) }) != loaded.map({ $0.displays.map(\.stableDisplayUUID) }) {
+            Self.log.notice("presets: removed AirPlay display entries from \(self.presets.count, privacy: .public) preset(s)")
+            SettingsService.shared.save(presets, filename: filename)
+            lastLoadedFileModification = modificationDate()
+        }
         // The next save rewrites the file: keep a copy of what this build could not read.
         if decoded == nil || decoded?.unreadable != 0 {
             let copy = SettingsService.shared.keepCopy(of: filename)
@@ -59,49 +66,7 @@ final class PresetService: ObservableObject, @unchecked Sendable {
     func savePresets() {
         SettingsService.shared.save(presets, filename: filename)
         lastLoadedFileModification = modificationDate()
-        // Shortcuts live on presets, so any preset change may add/remove/steal one.
         HotkeyService.shared.syncRegistrations()
-    }
-
-    private func normalizeHeadlessEntries(at index: Int) {
-        let virtual = VirtualDisplayService.shared
-        let displays = DisplayManagerAccessor.shared.displays
-        var normalized: [DisplayPresetEntry] = []
-        var seen = Set<String>()
-        for e in presets[index].displays {
-            if seen.contains(e.stableDisplayUUID) { continue }
-            seen.insert(e.stableDisplayUUID)
-            if CrispVirtualDisplayIdentity.isCrispVirtualUUID(e.displayUUID) {
-                var v = e
-                let activeConfig = virtual.configs.first { cfg in
-                    virtual.isActive(cfg.id) && e.matchesDisplay(uuid: cfg.displayUUID)
-                }
-                if let cfg = activeConfig, v.connected != false {
-                    v.connected = true
-                    if v.width == nil, let id = virtual.displayID(of: cfg.id),
-                       let mode = CGDisplayCopyDisplayMode(id) {
-                        v.width = mode.width; v.height = mode.height
-                        v.isHiDPI = mode.pixelWidth > mode.width; v.refreshRate = mode.refreshRate
-                    }
-                    if v.arrangementX == nil, let id = virtual.displayID(of: cfg.id) {
-                        let origin = CGDisplayBounds(id).origin
-                        v.arrangementX = origin.x; v.arrangementY = origin.y
-                    }
-                } else if v.connected == nil {
-                    v.connected = false
-                }
-                normalized.append(v)
-            } else {
-                normalized.append(DisplayPresetEntry(displayUUID: e.displayUUID, connected: false))
-            }
-        }
-        // Add any virtual configs not yet in the list (off by default).
-        for config in virtual.configs where !seen.contains(config.displayUUID) {
-            let isOn = virtual.isActive(config.id) || displays.contains { $0.isOnline && $0.presetUUID == config.displayUUID }
-            normalized.append(DisplayPresetEntry(displayUUID: config.displayUUID, connected: isOn))
-        }
-        presets[index].displays = normalized
-        presets[index].headlessOnly = true
     }
 
     private func modificationDate() -> Date? {
@@ -114,7 +79,6 @@ final class PresetService: ObservableObject, @unchecked Sendable {
     func loadPresetsIfCurrent() {
         guard let mtime = modificationDate(), mtime != lastLoadedFileModification else { return }
         loadPresets()
-        HotkeyService.shared.syncRegistrations()
     }
 
     // MARK: - CRUD
@@ -131,14 +95,6 @@ final class PresetService: ObservableObject, @unchecked Sendable {
         savePresets()
     }
 
-    // MARK: - Shortcuts (issue #61)
-
-    /// Sets a preset's shortcut, stealing the combo from every other holder: last save wins.
-    func commitShortcut(_ shortcut: KeyboardShortcut?, forPresetID id: UUID) {
-        guard SettingsService.shared.assignPresetShortcut(shortcut, forPresetID: id, presets: &presets) else { return }
-        savePresets()
-    }
-
     func updatePreset(id: UUID) {
         guard let index = presets.firstIndex(where: { $0.id == id }) else { return }
         let existing = presets[index]
@@ -151,12 +107,12 @@ final class PresetService: ObservableObject, @unchecked Sendable {
             includeHDR: existing.includesHDR,
             includeConnection: existing.includesConnection,
             includeColor: existing.includesColor,
-            includeNightShift: existing.includes(.nightShift),
-            headlessOnly: existing.isHeadlessOnly
+            includeNightShift: existing.includes(.nightShift)
         )
-        presets[index].displays = existing.isHeadlessOnly
-            ? captured.displays
-            : DisplayPreset.updatedEntries(old: existing.displays, captured: captured.displays)
+        let oldPreset = existing.sanitized(
+            excludingAirPlay: AirPlayDisplayGuard.knownAirPlayUUIDs(probingOnline: false)
+        )
+        presets[index].displays = DisplayPreset.updatedEntries(old: oldPreset.displays, captured: captured.displays)
         presets[index].nightShift = captured.nightShift
         savePresets()
         activePresetID = id
@@ -165,16 +121,14 @@ final class PresetService: ObservableObject, @unchecked Sendable {
     /// Identity updates directly; a capture is dropped or re-captured only when its inclusion changed, so a
     /// rename keeps stored values.
     func editPreset(id: UUID, name: String, icon: String, colorName: String?,
-                    captures: Set<PresetCapture>, headlessOnly: Bool = false) {
+                    captures: Set<PresetCapture>) {
         guard let index = presets.firstIndex(where: { $0.id == id }) else { return }
         presets[index].name = name
         presets[index].icon = icon
         presets[index].colorName = colorName
-        let wasHeadless = presets[index].isHeadlessOnly
-        presets[index].headlessOnly = headlessOnly ? true : nil
-        if headlessOnly, !wasHeadless {
-            normalizeHeadlessEntries(at: index)
-        }
+        presets[index] = presets[index].sanitized(
+            excludingAirPlay: AirPlayDisplayGuard.knownAirPlayUUIDs(probingOnline: false)
+        )
         savePresets()
         for capture in PresetCapture.allCases
         where presets[index].includes(capture) != captures.contains(capture) {
@@ -186,6 +140,9 @@ final class PresetService: ObservableObject, @unchecked Sendable {
     /// an offline display.
     func setCapture(id: UUID, _ capture: PresetCapture, included: Bool) {
         guard let index = presets.firstIndex(where: { $0.id == id }) else { return }
+        presets[index] = presets[index].sanitized(
+            excludingAirPlay: AirPlayDisplayGuard.knownAirPlayUUIDs(probingOnline: false)
+        )
         if capture == .nightShift {
             presets[index].nightShift = included ? CoreBrightnessService.shared.nightShiftEnabled : nil
             savePresets()
@@ -199,10 +156,7 @@ final class PresetService: ObservableObject, @unchecked Sendable {
                 e.clear(capture)
                 return e
             }
-            if capture == .connection,
-               let live = displays.first(where: { entry.matchesDisplay(uuid: $0.presetUUID) }),
-               live.isAirPlayScreen {
-                e.connected = nil
+            if AirPlayDisplayGuard.isAirPlayPresetUUID(entry.displayUUID) {
                 return e
             }
             if capture == .connection, PhysicalDisplayToggleService.shared.isDisconnected(uuid: entry.displayUUID) {
@@ -298,16 +252,12 @@ final class PresetService: ObservableObject, @unchecked Sendable {
                              includeHDR: Bool = false,
                              includeConnection: Bool = false,
                              includeColor: Bool = false,
-                             includeNightShift: Bool = false,
-                             headlessOnly: Bool = false) -> DisplayPreset {
+                             includeNightShift: Bool = false) -> DisplayPreset {
+        _ = AirPlayDisplayGuard.knownAirPlayUUIDs(probingOnline: true)
         let displays = DisplayManagerAccessor.shared.displays
         var entries: [DisplayPresetEntry] = displays.compactMap { display -> DisplayPresetEntry? in
-            guard display.isOnline else { return nil }
-            let isVirt = VirtualDisplayService.shared.isVirtualDisplay(display.displayID)
-            if headlessOnly && !isVirt && !display.isAirPlayScreen {
-                // Physical screens are explicitly off in a Laptop preset; store no geometry for them.
-                return DisplayPresetEntry(displayUUID: display.presetUUID, connected: false)
-            }
+            // AirPlay targets belong to macOS Screen Mirroring and are never captured into a preset.
+            guard display.isOnline, !display.isAirPlayScreen else { return nil }
             let mode = display.currentDisplayMode
             return DisplayPresetEntry(
                 displayUUID: display.presetUUID,
@@ -318,10 +268,11 @@ final class PresetService: ObservableObject, @unchecked Sendable {
                 brightness: includeBrightness ? display.brightness / 100.0 : nil,
                 arrangementX: includeArrangement ? display.bounds.origin.x : nil,
                 arrangementY: includeArrangement ? display.bounds.origin.y : nil,
-                rotation: includeArrangement ? display.rotationDegrees : nil,
+                rotation: includeArrangement && !VirtualDisplayService.shared.isVirtualDisplay(display.displayID)
+                    ? display.rotationDegrees : nil,
                 imageAdjustment: includeImageAdjustment ? imageAdjustment(of: display) : nil,
                 hdr: includeHDR ? hdr(of: display) : nil,
-                connected: (includeConnection || headlessOnly) ? true : nil,
+                connected: includeConnection ? true : nil,
                 color: includeColor ? color(of: display) : nil,
                 mirrorSourceUUID: includeArrangement ? mirrorSourceUUID(of: display, in: displays) : nil
             )
@@ -329,21 +280,12 @@ final class PresetService: ObservableObject, @unchecked Sendable {
         if includeConnection { entries += offEntries(excluding: entries) }
         var preset = DisplayPreset(name: name, icon: icon, displays: entries)
         if includeNightShift { preset.nightShift = CoreBrightnessService.shared.nightShiftEnabled }
-        if headlessOnly {
-            preset.headlessOnly = true
-            // Every Crisp virtual config that was OFF during capture must be explicitly off,
-            // except the currently active ones just captured above; physical entries are marked false
-            // in preset metadata via headlessOnly on apply, never hidden.
-            let activeIDs = Set(entries.map(\.stableDisplayUUID))
-            preset.displays += VirtualDisplayService.shared.configs
-                .filter { !VirtualDisplayService.shared.isActive($0.id) && !activeIDs.contains($0.displayUUID) }
-                .map { DisplayPresetEntry(displayUUID: $0.displayUUID, connected: false) }
-        }
         return preset
     }
 
     private func offEntries(excluding entries: [DisplayPresetEntry]) -> [DisplayPresetEntry] {
         var result = PhysicalDisplayToggleService.shared.disconnected
+            .filter { record in !AirPlayDisplayGuard.isAirPlayPresetUUID(record.uuid) }
             .filter { record in !entries.contains { $0.matchesDisplay(uuid: record.uuid) } }
             .map { DisplayPresetEntry(displayUUID: $0.uuid, connected: false) }
         let virtual = VirtualDisplayService.shared
@@ -361,9 +303,11 @@ final class PresetService: ObservableObject, @unchecked Sendable {
     }
 
     private func mirrorSourceUUID(of display: DisplayInfo, in displays: [DisplayInfo]) -> String {
+        guard !display.isAirPlayScreen else { return "" }
         if MirroredModeService.shared.isActive(for: display.displayID) { return "" }
         guard let sourceID = MirrorService.shared.mirrorSource(for: display.displayID),
-              let source = displays.first(where: { $0.displayID == sourceID }) else { return "" }
+              let source = displays.first(where: { $0.displayID == sourceID }),
+              !source.isAirPlayScreen else { return "" }
         return CrispVirtualDisplayIdentity.canonicalUUID(source.presetUUID)
     }
 

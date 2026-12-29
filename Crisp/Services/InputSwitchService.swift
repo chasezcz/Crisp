@@ -51,6 +51,8 @@ final class InputSwitchService: ObservableObject {
     /// software brightness still takes input writes.
     func isAvailable(for display: DisplayInfo) -> Bool {
         guard !display.isBuiltin, !display.hasNativeBrightness, !display.ddcOff else { return false }
+        guard !display.isAirPlayScreen,
+              !VirtualDisplayService.shared.isVirtualDisplay(display.displayID) else { return false }
         let uuid = display.displayUUID
         return store.hasState(uuid) || listed[uuid]?.isEmpty == false
             || BrightnessService.shared.isDDCAvailable(for: display.displayID) == true
@@ -65,7 +67,9 @@ final class InputSwitchService: ObservableObject {
     private var refreshTasks: [String: Task<Void, Never>] = [:]
 
     func refreshInput(_ display: DisplayInfo) async {
-        guard !display.isBuiltin, !display.hasNativeBrightness, !display.ddcOff else { return }
+        guard !display.isBuiltin, !display.hasNativeBrightness, !display.ddcOff,
+              !display.isAirPlayScreen,
+              !VirtualDisplayService.shared.isVirtualDisplay(display.displayID) else { return }
         let uuid = display.displayUUID
         let displayID = display.displayID
         guard store.shouldRead(uuid) else { return }
@@ -84,6 +88,8 @@ final class InputSwitchService: ObservableObject {
 
     /// Once per monitor, when the list first opens, so an unused monitor sees no traffic. A second caller waits.
     func readListIfNeeded(_ display: DisplayInfo) async {
+        guard !display.isAirPlayScreen,
+              !VirtualDisplayService.shared.isVirtualDisplay(display.displayID) else { return }
         let uuid = display.displayUUID
         let displayID = display.displayID
         guard listed[uuid] == nil else { return }
@@ -113,6 +119,7 @@ final class InputSwitchService: ObservableObject {
     // MARK: - User changes
 
     func mark(_ value: UInt16, for display: DisplayInfo) {
+        guard !display.isAirPlayScreen else { return }
         if store.mark(value, for: display.displayUUID) { saveMacInput() }
     }
 
@@ -135,6 +142,10 @@ final class InputSwitchService: ObservableObject {
     /// Switches, then disconnects so macOS frees the space. Returns whether it disconnected: not on Intel, and
     /// not for the last display, where it still switches (decided 2026-10-05: the user goes to the other computer).
     func switchInput(_ display: DisplayInfo, to value: UInt16) async -> Result<Bool, SwitchError> {
+        guard !display.isAirPlayScreen,
+              !VirtualDisplayService.shared.isVirtualDisplay(display.displayID) else {
+            return .failure(.writeFailed)
+        }
         let uuid = display.displayUUID
         let displayID = display.displayID
         if store.shouldRead(uuid),
@@ -162,8 +173,16 @@ final class InputSwitchService: ObservableObject {
     /// a monitor from the other computer.
     @discardableResult
     func reconnect(uuid: String) async -> Result<Void, PhysicalDisplayToggleService.ToggleError> {
+        if AirPlayDisplayGuard.isAirPlayPresetUUID(uuid) {
+            // AirPlay connection belongs to Screen Mirroring; treat reconnect as a no-op success
+            // so presets never fail trying to "reconnect" an AirPlay target.
+            return .success(())
+        }
         let toggle = PhysicalDisplayToggleService.shared
-        let returnInput = toggle.disconnected.first { $0.uuid == uuid }?.returnInput
+        let normalized = AirPlayDisplayGuard.normalizeUUID(uuid)
+        let returnInput = toggle.disconnected.first {
+            AirPlayDisplayGuard.normalizeUUID($0.uuid) == normalized
+        }?.returnInput
         let result = await toggle.reconnect(uuid: uuid)
         guard case .success = result, let returnInput else { return result }
         // One write: the monitor re-links to this Mac (a 1.5 s hot plug drop).

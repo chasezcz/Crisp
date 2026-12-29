@@ -668,6 +668,7 @@ struct DisplayRowView: View {
     private var showsSwitch: Bool {
         settings.showConnectionSwitches && toggleService.isSupported
             && !display.isAirPlayScreen
+            && !VirtualDisplayService.shared.isVirtualDisplay(display.displayID)
             && !toggleService.wouldLeaveNoActiveDisplay(display.displayID)
     }
 

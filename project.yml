@@ -94,6 +94,7 @@ targets:
       - path: Crisp/Models/BrightnessKeySteps.swift
       - path: Crisp/Models/ScreenCount.swift
       - path: Crisp/Models/AirPlayDisplayGuard.swift
+      - path: Crisp/Models/PhysicalDisconnectResolver.swift
       - path: Crisp/Models/ReconnectableDisplays.swift
       - path: Crisp/Models/DDCVolumeMax.swift
       - path: Crisp/Models/VolumeKeyRouting.swift

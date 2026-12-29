@@ -4,9 +4,9 @@ import os.log
 /// Same category as HotkeyService so one log stream shows the whole chain.
 private let recorderLog = Logger(subsystem: "com.crisp.app", category: "hotkey")
 
-/// Record-in-place shortcut row for Settings and the preset form (#61). Tapping toggles recording; a local
+/// Record-in-place shortcut row for Settings (#61). Tapping toggles recording; a local
 /// keyDown monitor captures the next valid combo, Esc cancels. All hotkeys are suspended while recording.
-/// Settings commits at once; the preset form holds the value until Save.
+/// Settings commits at once.
 struct ShortcutRecorderRow: View {
     let label: String
     @Binding var shortcut: KeyboardShortcut?
