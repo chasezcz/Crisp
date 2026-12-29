@@ -194,15 +194,20 @@ def main() -> None:
     # Drop AirPlay UUIDs from DDC input-source records so stale entries never masquerade as monitors.
     for input_key in ("crisp.InputMacSource", "crisp.InputSourcesListed", "crisp.InputMarkedByUser"):
         val = pl.get(input_key)
+        excluded_upper = {u.upper() for u in known_airplay}
         if isinstance(val, dict):
-            cleaned = {k: v for k, v in val.items() if k.upper() not in {u.upper() for u in known_airplay}}
-            subprocess.run(["defaults", "write", "com.crisp.app", input_key, "-dict-add"] if not cleaned else
-                           ["defaults", "delete", "com.crisp.app", input_key], check=False)
+            cleaned = {k: v for k, v in val.items() if k.upper() not in excluded_upper}
+            subprocess.run(["defaults", "delete", "com.crisp.app", input_key], check=False)
             if cleaned:
-                for k, v in cleaned.items():
-                    subprocess.run(["defaults", "write", "com.crisp.app", input_key, k, "-int", str(v)], check=False)
+                if all(isinstance(v, int) for v in cleaned.values()):
+                    args = ["defaults", "write", "com.crisp.app", input_key, "-dict"]
+                    for k, v in cleaned.items():
+                        args.extend([k, "-int", str(v)])
+                    subprocess.run(args, check=False)
+                else:
+                    defaults_write_data(input_key, cleaned)
         elif isinstance(val, list):
-            cleaned = [x for x in val if str(x).upper() not in {u.upper() for u in known_airplay}]
+            cleaned = [x for x in val if str(x).upper() not in excluded_upper]
             subprocess.run(["defaults", "delete", "com.crisp.app", input_key], check=False)
             if cleaned:
                 defaults_write_string_array(input_key, cleaned)

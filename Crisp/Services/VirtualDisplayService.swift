@@ -262,16 +262,15 @@ final class VirtualDisplayService: ObservableObject, @unchecked Sendable {
                            refreshRate: Double?) async -> Bool {
         guard let config = configs.first(where: { $0.id == configID }) else { return false }
         if isActive(configID), let displayID = activeDisplayObjects[configID]?.displayID {
-            if await applyLogicalMode(on: displayID, logicalWidth: width, logicalHeight: height,
-                                      isHiDPI: isHiDPI, refreshRate: refreshRate, persist: false) {
-                _ = await ensureExtended(displayID: displayID)
-                return true
-            }
-            // Size not in ladder: recreate once with it included, then apply.
-            destroy(configID: configID)
-            let start = StartMode(width: width, height: height, isHiDPI: isHiDPI, refreshRate: refreshRate)
-            guard await create(config: config, startMode: start) else { return false }
-            return true
+            // Never destroy a live virtual screen to change its mode: recreating a Crisp virtual
+            // display that a remote client is viewing kills the stream and churns display IDs.
+            // Every Crisp ladder already declares dense HiDPI and 1x sizes; apply directly on it.
+            let applied = await applyLogicalMode(
+                on: displayID, logicalWidth: width, logicalHeight: height,
+                isHiDPI: isHiDPI, refreshRate: refreshRate, persist: false
+            )
+            _ = await ensureExtended(displayID: displayID)
+            return applied
         }
         return await create(config: config, startMode: StartMode(width: width, height: height, isHiDPI: isHiDPI, refreshRate: refreshRate))
     }
@@ -320,7 +319,6 @@ final class VirtualDisplayService: ObservableObject, @unchecked Sendable {
             return matches.max { $0.refreshRate < $1.refreshRate }
         }
 
-        let holdCheck = persist
         for _ in 0..<10 {
             guard let target = findMode() else {
                 await ReconfigEvents.shared.next(for: displayID, matching: .setModeFlag, timeout: 0.3)
@@ -330,13 +328,19 @@ final class VirtualDisplayService: ObservableObject, @unchecked Sendable {
                cur.width == target.width, cur.height == target.height,
                cur.pixelWidth == target.pixelWidth,
                abs(cur.refreshRate - target.refreshRate) < 0.5 {
-                if !holdCheck { return true }
-                guard await ReconfigEvents.shared.next(for: displayID, matching: .setModeFlag, timeout: 0.3) else {
-                    return true
-                }
-                continue
+                // Already on target: no mode-set event will fire for a no-op change.
+                return true
             }
             _ = await ResolutionService.applyModeSync(target, on: displayID)
+            // Wait briefly for WindowServer to report the settled mode before re-issuing.
+            for _ in 0..<10 {
+                if let cur = CGDisplayCopyDisplayMode(displayID),
+                   cur.width == target.width, cur.height == target.height,
+                   cur.pixelWidth == target.pixelWidth {
+                    break
+                }
+                try? await Task.sleep(nanoseconds: 100_000_000)
+            }
         }
         guard let cur = CGDisplayCopyDisplayMode(displayID) else { return false }
         return cur.width == logicalWidth && cur.height == logicalHeight

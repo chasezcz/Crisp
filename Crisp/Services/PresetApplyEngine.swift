@@ -309,6 +309,16 @@ final class PresetApplyEngine {
             // Preset rate wins over config default rate so the entry restores exactly what was saved.
             let ok = await virtualService.ensureLogicalMode(
                 configID: configID, width: w, height: h, isHiDPI: hiDPI, refreshRate: entry.refreshRate)
+            // WindowServer applies mode changes asynchronously; confirm on the actual current mode
+            // for up to 2 s instead of failing on a stale snapshot while the mode settles.
+            for _ in 0..<20 {
+                if let cur = DisplayMode.currentMode(for: display.displayID),
+                   cur.width == w, cur.height == h, cur.isHiDPI == hiDPI {
+                    display.currentDisplayMode = cur
+                    return true
+                }
+                try? await Task.sleep(nanoseconds: 100_000_000)
+            }
             display.currentDisplayMode = DisplayMode.currentMode(for: display.displayID)
             return ok
         }
