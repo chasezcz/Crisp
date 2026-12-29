@@ -333,6 +333,12 @@ final class PhysicalDisplayToggleService: ObservableObject {
               !AirPlayDisplayGuard.isAirPlayDisplay(displayID) else {
             return .failure(.airPlayManaged)
         }
+        // Third-party virtual screens (UU Remote, BetterDisplay virtuals) have no IOMobileFramebuffer
+        // location in CoreDisplay's info dictionary; physical panels always have one.
+        guard display.isBuiltin || (channelLocation(for: displayID)?.isEmpty == false) else {
+            Self.log.notice("disconnect refused: \(display.displayUUID, privacy: .public) has no physical framebuffer location (virtual screen)")
+            return .failure(.displayNotFound)
+        }
         if wouldLeaveNoActiveDisplay(displayID) {
             Self.log.notice("disconnect refused: \(display.displayUUID, privacy: .public) id \(displayID, privacy: .public) is the last active display")
             return .failure(.wouldLeaveNoActiveDisplay)

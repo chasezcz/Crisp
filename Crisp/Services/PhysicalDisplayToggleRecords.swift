@@ -127,7 +127,9 @@ extension PhysicalDisplayToggleService {
         guard isSupported, !disconnected.isEmpty else { return }
         let slots = currentSlots()
         let offlinePhysicalIDs = Set(
-            slots.filter { !$0.isOnline && PhysicalDisconnectResolver.isPhysicalSlot($0) }.map(\.id)
+            slots.filter {
+                !$0.isOnline && PhysicalDisconnectResolver.isPhysicalSlot($0) && $0.location?.isEmpty == false
+            }.map(\.id)
         )
         let ids: [CGDirectDisplayID] = offlinePhysicalIDs.filter { id in
             disconnected.contains { record in resolveSlotID(for: record, in: slots) == id }
