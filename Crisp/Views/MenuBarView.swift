@@ -667,6 +667,7 @@ struct DisplayRowView: View {
     /// Same rule as the Disconnect row: never offered for the last viewable screen.
     private var showsSwitch: Bool {
         settings.showConnectionSwitches && toggleService.isSupported
+            && !display.isAirPlayScreen
             && !toggleService.wouldLeaveNoActiveDisplay(display.displayID)
     }
 

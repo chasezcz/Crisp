@@ -13,7 +13,8 @@ struct DisconnectDisplayRow: View {
     @State private var errorMessage: String?
 
     var body: some View {
-        let refused = service.wouldLeaveNoActiveDisplay(display.displayID)
+        let isAirPlay = display.isAirPlayScreen
+        let refused = isAirPlay || service.wouldLeaveNoActiveDisplay(display.displayID)
         // A virtual display is not the "only active display" the line names, so its row hides as before.
         if service.isSupported, !(refused && VirtualDisplayService.shared.isVirtualDisplay(display.displayID)) {
             VStack(alignment: .leading, spacing: 0) {
@@ -38,7 +39,8 @@ struct DisconnectDisplayRow: View {
 
                 // Outlives a replug and reboot (PhysicalDisplayToggleService.reconcile); nothing else shows
                 // the state, so say it here.
-                Text(refused ? "The only active display can't be disconnected." as LocalizedStringKey
+                Text(isAirPlay ? "AirPlay displays can't be turned off in Crisp. Use Screen Mirroring to disconnect." as LocalizedStringKey
+                     : refused ? "The only active display can't be disconnected." as LocalizedStringKey
                      : "Stays disconnected until you reconnect it here.")
                     .font(.caption)
                     .foregroundColor(.secondary)
@@ -57,7 +59,7 @@ struct DisconnectDisplayRow: View {
     }
 
     private func disconnect() {
-        guard !busy else { return }
+        guard !busy, !display.isAirPlayScreen else { return }
         busy = true
         errorMessage = nil
         Task { @MainActor in

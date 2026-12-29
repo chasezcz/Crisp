@@ -273,7 +273,8 @@ class DisplayManager: ObservableObject {
     }
 
     private func autoEnableHiDPIIfNeeded(for display: DisplayInfo) async {
-        guard !VirtualDisplayService.shared.isVirtualDisplay(display.displayID) else { return }
+        guard !VirtualDisplayService.shared.isVirtualDisplay(display.displayID),
+              !display.isAirPlayScreen else { return }
         let vendor = display.vendorNumber
         let product = display.modelNumber
         guard vendor != 0, product != 0 else { return }

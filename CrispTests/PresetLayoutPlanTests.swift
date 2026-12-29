@@ -93,6 +93,23 @@ final class PresetLayoutPlanTests: XCTestCase {
         XCTAssertEqual(Set(issues.map(\.displayUUID)), ["PHYS1", "PHYS2"])
     }
 
+    func testConnectionIssuesExemptAirPlayDisplays() {
+        let airPlay = "133DBF7C-C119-43A4-B6F0-3632F79E8D58"
+        let preset = DisplayPreset(name: "Remote", icon: "display", displays: [
+            DisplayPresetEntry(displayUUID: airPlay, connected: false)
+        ], headlessOnly: true)
+        let issues = PresetLayoutPlan.connectionIssues(
+            preset: preset, onlineUUIDs: [airPlay], onlinePhysicalUUIDs: [airPlay],
+            requiredReconnectUUIDs: [], exemptUUIDs: [airPlay]
+        )
+        XCTAssertTrue(issues.isEmpty)
+        let withoutExemption = PresetLayoutPlan.connectionIssues(
+            preset: preset, onlineUUIDs: [airPlay], onlinePhysicalUUIDs: [airPlay],
+            requiredReconnectUUIDs: []
+        )
+        XCTAssertFalse(withoutExemption.isEmpty)
+    }
+
     func testLegacyPresetWithoutRotationDecodesAndKeepsCompatibility() throws {
         let json = Data("""
         {"id":"11111111-2222-3333-4444-555555555555","name":"Old","icon":"display",

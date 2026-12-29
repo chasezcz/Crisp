@@ -155,12 +155,15 @@ extension DisplayPreset {
     }
 
     func connectionPlan(online: Set<String>, disconnected: Set<String>,
-                        physicalOnline: Set<String> = []) -> PresetConnectionPlan {
+                        physicalOnline: Set<String> = [],
+                        neverDisconnect: Set<String> = []) -> PresetConnectionPlan {
         var plan = PresetConnectionPlan()
         let online = Set(online.map(CrispVirtualDisplayIdentity.canonicalUUID))
         let disconnected = Set(disconnected.map(CrispVirtualDisplayIdentity.canonicalUUID))
         let physical = Set(physicalOnline.map(CrispVirtualDisplayIdentity.canonicalUUID))
+        let excluded = Set(neverDisconnect.map(CrispVirtualDisplayIdentity.canonicalUUID))
         for entry in displays {
+            guard !excluded.contains(entry.stableDisplayUUID) else { continue }
             if entry.connected == true, disconnected.contains(entry.stableDisplayUUID) {
                 plan.reconnect.append(entry.stableDisplayUUID)
             } else if entry.connected == false, online.contains(entry.stableDisplayUUID) {
@@ -172,6 +175,7 @@ extension DisplayPreset {
             // even one not listed in preset.displays, only when a Crisp virtual screen
             // is explicitly marked connected to hold the session.
             for uuid in physical where online.contains(uuid) && !plan.disconnect.contains(uuid) {
+                guard !excluded.contains(uuid) else { continue }
                 plan.disconnect.append(uuid)
             }
         }

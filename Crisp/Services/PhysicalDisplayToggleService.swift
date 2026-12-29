@@ -54,6 +54,7 @@ final class PhysicalDisplayToggleService: ObservableObject {
     enum ToggleError: Error, Sendable, CustomStringConvertible {
         case unsupportedPlatform
         case wouldLeaveNoActiveDisplay
+        case airPlayManaged
         case configurationFailed(CGError)
         case displayNotFound
         /// The 10s wrapper only stops waiting; it can't cancel CGCompleteDisplayConfiguration,
@@ -66,6 +67,8 @@ final class PhysicalDisplayToggleService: ObservableObject {
                 return String(localized: "Physical display disconnect requires Apple Silicon (macOS 13+).")
             case .wouldLeaveNoActiveDisplay:
                 return String(localized: "Refusing to disconnect: it would leave no active display.")
+            case .airPlayManaged:
+                return String(localized: "AirPlay displays can't be turned off in Crisp. Use Screen Mirroring to disconnect.")
             case .configurationFailed(let err):
                 return String(localized: "Display configuration failed (CGError \(String(err.rawValue))).")
             case .displayNotFound:
@@ -395,6 +398,10 @@ final class PhysicalDisplayToggleService: ObservableObject {
     private func performDisconnect(_ display: DisplayInfo, returnInput: UInt16?, fromPreset: Bool,
                                    deferStateRestore: Bool = false) async -> Result<Void, ToggleError> {
         guard isSupported else { return .failure(.unsupportedPlatform) }
+        guard !AirPlayDisplayGuard.isAirPlayDisplay(display) else {
+            Self.log.notice("disconnect refused: \(display.displayUUID, privacy: .public) is an AirPlay display, managed in Screen Mirroring")
+            return .failure(.airPlayManaged)
+        }
         // The ID can be reassigned while the call waited its turn.
         let displayID = onlineDisplayIDs().first { uuid(for: $0) == display.displayUUID } ?? display.displayID
         if wouldLeaveNoActiveDisplay(displayID) {
@@ -695,6 +702,12 @@ final class PhysicalDisplayToggleService: ObservableObject {
     /// Lunar BlackOut, screen_tune, BetterDisplay), which is what makes the disconnect stick.
     private func setEnabled(_ enabled: Bool, displayID: CGDirectDisplayID) async -> Result<Void, ToggleError> {
         let action = enabled ? "enable" : "disable"
+        // Last-line guard: nothing in Crisp may disable an AirPlay screen (disconnect, preset,
+        // remembered-disconnect replay, or softReconnect blink).
+        if !enabled, AirPlayDisplayGuard.isAirPlayDisplay(displayID) {
+            Self.log.notice("\(action, privacy: .public) \(displayID, privacy: .public) refused: AirPlay display is managed manually in Screen Mirroring")
+            return .failure(.airPlayManaged)
+        }
         let waited = DispatchTime.now()
         // No DDC traffic while this transaction runs: WindowServer's enable can wait behind an
         // in-flight I2C read and freeze the whole machine with it (issue #33).
@@ -951,6 +964,7 @@ extension PhysicalDisplayToggleService {
 /// drops the record if it can't take, so the list never claims a lit display is
 /// disconnected. See docs/display-notes.md (reconcile).
 func reconcile() {
+    pruneAirPlayDisconnectRecords()
     guard !presetBatchInProgress, !disconnected.isEmpty else { return }
     let onlineIDs = onlineDisplayIDs()
     let onlineUUIDs = Set(onlineIDs.map { uuid(for: $0) })
@@ -988,6 +1002,30 @@ func reconcile() {
             self.reapplyInFlight.remove(record.uuid)
         }
     }
+}
+
+/// Drops any remembered-disconnect records that target an AirPlay screen so `reconcile`
+/// never switches it back off when a screen-mirroring session starts.
+@discardableResult
+func pruneAirPlayDisconnectRecords() -> Int {
+    guard !disconnected.isEmpty else { return 0 }
+    let before = disconnected.count
+    let knownIDs = allDisplaysIncludingDisabled()
+    disconnected.removeAll { record in
+        if let liveID = knownIDs.first(where: { uuid(for: $0) == record.uuid }) {
+            return AirPlayDisplayGuard.isAirPlayDisplay(liveID)
+        }
+        return record.isAirPlayDisconnectRecordName
+    }
+    let removed = before - disconnected.count
+    if removed > 0 {
+        let remaining = Set(disconnected.map(\.uuid))
+        virtualOnlySessionUUIDs.formIntersection(remaining)
+        saveVirtualOnlySession()
+        saveDesired()
+        Self.log.notice("dropped \(removed, privacy: .public) AirPlay disconnect record(s)")
+    }
+    return removed
 }
 
 /// Starts this pass's one restore, once a disable has actually moved things (restoreStates'
@@ -1295,7 +1333,7 @@ extension PhysicalDisplayToggleService {
     var reconnectable: [DisconnectedDisplay] {
         let attached = attachedProductNames()
         return disconnected.filter { record in
-            ReconnectableDisplays.isReconnectable(
+            !record.isAirPlayDisconnectRecordName && ReconnectableDisplays.isReconnectable(
                 name: record.name,
                 isBuiltin: record.isBuiltin,
                 attachedProductNames: attached
@@ -1330,5 +1368,12 @@ extension PhysicalDisplayToggleService {
             entry = IOIteratorNext(iterator)
         }
         return ReconnectableDisplays.attachedProductNames(from: nodes)
+    }
+}
+
+extension PhysicalDisplayToggleService.DisconnectedDisplay {
+    /// Fallback for records whose AirPlay display is already gone from SLS and can't be queried.
+    var isAirPlayDisconnectRecordName: Bool {
+        name.contains("隔空播放") || name.localizedCaseInsensitiveContains("(AirPlay)")
     }
 }

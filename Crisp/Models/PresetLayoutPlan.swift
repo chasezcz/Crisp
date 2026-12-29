@@ -195,19 +195,23 @@ enum PresetLayoutPlan {
     /// Verifies post-apply online state against the preset's connection intent.
     ///
     /// - `onlineUUIDs`: preset-matching UUIDs of currently online displays.
-    /// - `onlinePhysicalUUIDs`: canonical UUIDs of currently online physical displays (non-virtual).
+    /// - `onlinePhysicalUUIDs`: canonical UUIDs of currently online physical displays (non-virtual,
+    ///   excluding AirPlay targets whose connection is owned by Screen Mirroring).
     /// - `requiredReconnectUUIDs`: UUIDs that were held in Crisp's disconnected set before apply
     ///   and whose preset entry demands `connected: true`. If still offline after apply, that
     ///   is a real reconnect failure (physically unplugged monitors that were never in `disconnected`
     ///   are not in this set and remain skipped without error, as before).
+    /// - `exemptUUIDs`: displays whose connection Crisp never changes (AirPlay screens).
     static func connectionIssues(
         preset: DisplayPreset, onlineUUIDs: Set<String>, onlinePhysicalUUIDs: Set<String>,
-        requiredReconnectUUIDs: Set<String>
+        requiredReconnectUUIDs: Set<String>, exemptUUIDs: Set<String> = []
     ) -> [ConnectionIssue] {
         let online = Set(onlineUUIDs.map(CrispVirtualDisplayIdentity.canonicalUUID))
         let required = Set(requiredReconnectUUIDs.map(CrispVirtualDisplayIdentity.canonicalUUID))
+        let exempt = Set(exemptUUIDs.map(CrispVirtualDisplayIdentity.canonicalUUID))
         var issues: [ConnectionIssue] = []
         for entry in preset.displays {
+            guard !exempt.contains(entry.stableDisplayUUID) else { continue }
             guard let connected = entry.connected else { continue }
             let uuid = entry.stableDisplayUUID
             if !connected, online.contains(uuid) {

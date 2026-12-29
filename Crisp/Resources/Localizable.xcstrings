@@ -459,6 +459,22 @@
         }
       }
     },
+    "AirPlay displays can't be turned off in Crisp. Use Screen Mirroring to disconnect.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Crisp 不允许关闭隔空投屏（AirPlay）屏幕，请在「屏幕镜像」中手动操作。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Crisp 不允許關閉 AirPlay（螢幕鏡像）螢幕，請在「螢幕鏡像」中手動操作。"
+          }
+        }
+      }
+    },
     "All Profiles": {
       "extractionState": "stale",
       "localizations": {

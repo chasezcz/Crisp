@@ -600,6 +600,7 @@ private struct AdvancedDisplayPage: View {
                     ))
                 }
                 if PhysicalDisplayToggleService.shared.isSupported,
+                   !display.isAirPlayScreen,
                    !PhysicalDisplayToggleService.shared.wouldLeaveNoActiveDisplay(display.displayID) {
                     CenteredRow(title: "Disconnect Display",
                                 detail: Text("Stays disconnected until you reconnect it from the menu bar.")) {
@@ -655,6 +656,7 @@ private struct AdvancedDisplayPage: View {
     }
 
     private func disconnect() {
+        guard !display.isAirPlayScreen else { return }
         busy = true
         Task { @MainActor in
             let result = await PhysicalDisplayToggleService.shared.disconnect(display)

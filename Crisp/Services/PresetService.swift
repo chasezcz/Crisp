@@ -199,6 +199,12 @@ final class PresetService: ObservableObject, @unchecked Sendable {
                 e.clear(capture)
                 return e
             }
+            if capture == .connection,
+               let live = displays.first(where: { entry.matchesDisplay(uuid: $0.presetUUID) }),
+               live.isAirPlayScreen {
+                e.connected = nil
+                return e
+            }
             if capture == .connection, PhysicalDisplayToggleService.shared.isDisconnected(uuid: entry.displayUUID) {
                 e.connected = false
                 return e
@@ -298,7 +304,7 @@ final class PresetService: ObservableObject, @unchecked Sendable {
         var entries: [DisplayPresetEntry] = displays.compactMap { display -> DisplayPresetEntry? in
             guard display.isOnline else { return nil }
             let isVirt = VirtualDisplayService.shared.isVirtualDisplay(display.displayID)
-            if headlessOnly && !isVirt {
+            if headlessOnly && !isVirt && !display.isAirPlayScreen {
                 // Physical screens are explicitly off in a Laptop preset; store no geometry for them.
                 return DisplayPresetEntry(displayUUID: display.presetUUID, connected: false)
             }
